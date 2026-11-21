@@ -360,6 +360,68 @@ def MMD_dr(Y_te:Array,
     third_term = K_truth_truth.mean()
     return first_term - second_term + third_term
 
+def MoG_MMD(X):
+
+    #hard-coded values for DGP_binary under a0=1
+    means=jnp.array([0.,1.,2.])
+    p2 = 0.5/(1+jnp.exp(2))
+    probs = jnp.array([0.25, 0.75-p2, p2])
+    sigma=1
+    
+    kernel=gaussian_kernel(sigma)
+    K_tr_tr = kernel.make_distance_matrix(X,X)
+
+    first_term = K_tr_tr.mean()
+    
+    K_P_vec=jnp.exp(-(X[:, None]-means)**2/4)/jnp.sqrt(2) @ probs
+    second_term = 2*K_P_vec.mean()
+
+    third_term = probs @ (jnp.exp(-jnp.subtract.outer(means, means)**2/6)/jnp.sqrt(3)) @ probs
+    return first_term - second_term + third_term
+
+def MoG_MMD_plugin(Y,plugin_estimate):
+    #MMD based on plugin mean embedding for distribution P and sample from distribution Q
+
+    #hard-coded values for DGP_binary under a0=1
+    means=jnp.array([0.,1.,2.])
+    p2 = 0.5/(1+jnp.exp(2))
+    probs = jnp.array([0.25, 0.75-p2, p2])
+    sigma=1
+    
+    kernel=gaussian_kernel(sigma)
+    K_tr_tr = kernel.make_distance_matrix(Y, Y)
+
+    first_term = (plugin_estimate.T @ K_tr_tr @ plugin_estimate).mean()
+
+    K_P_vec=jnp.exp(-(Y[:, None]-means)**2/4)/jnp.sqrt(2) @ probs
+    
+    second_term = 2*(plugin_estimate.T @ K_P_vec).mean()
+    third_term = probs @ (jnp.exp(-jnp.subtract.outer(means, means)**2/6)/jnp.sqrt(3)) @ probs
+    
+    return first_term - second_term + third_term
+
+def MoG_MMD_dr(Y_tr,Y_te,dr,EIF_estimate):
+
+    #hard-coded values for DGP_binary under a0=1
+    means=jnp.array([0.,1.,2.])
+    p2 = 0.5/(1+jnp.exp(2))
+    probs = jnp.array([0.25, 0.75-p2, p2])
+    sigma=1
+
+    kernel=gaussian_kernel(sigma)
+    
+    K_tr_tr = kernel.make_distance_matrix(Y_tr, Y_tr)
+    K_tr_te = kernel.make_distance_matrix(Y_tr,Y_te)
+    K_te_te = kernel.make_distance_matrix(Y_te,Y_te)
+    
+    K_P_tr=jnp.exp(-(Y_tr[:, None]-means)**2/4)/jnp.sqrt(2) @ probs
+    K_P_te=jnp.exp(-(Y_te[:, None]-means)**2/4)/jnp.sqrt(2) @ probs
+    
+    first_term = (EIF_estimate.T @ K_tr_tr @ EIF_estimate).mean() + (dr.T @ K_te_te @ dr).mean() + (EIF_estimate.T @ K_tr_te @ dr).mean() + (dr.T @ K_tr_te.T @ EIF_estimate).mean()
+    second_term = 2*(dr.T @ K_P_te).mean() + 2*(EIF_estimate.T @ K_P_tr).mean()
+    third_term = probs @ (jnp.exp(-jnp.subtract.outer(means, means)**2/6)/jnp.sqrt(3)) @ probs
+    return first_term - second_term + third_term
+
 def KTE(A_1,M_1,X_1,Y_1,A_2,M_2,X_2,Y_2,x_method='logistic',mx_method='logistic',subsample=True,params=None):
     """computes the test statistic from the doubly robust kernel treatment effects test"""
     

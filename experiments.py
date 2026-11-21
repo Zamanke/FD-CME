@@ -8,7 +8,7 @@ from DGPs import DGP_univariate, DGP_high_dim_X, DGP_high_dim_M, DGP_high_dim_MX
 
 from utils import Array,Scalar
 from KRR_utils import learn_hyperparams
-from embeddings import compute_EIF_a0, compute_plugin_a0, MMD, MMD_plugin, MMD_dr, KTE
+from embeddings import compute_EIF_a0, compute_plugin_a0, MMD, MMD_plugin, MMD_dr, MoG_MMD, MoG_MMD_plugin, MoG_MMD_dr, KTE
 
 def run_convergence_experiment(DGP,
                                n:int,
@@ -18,10 +18,13 @@ def run_convergence_experiment(DGP,
                                params=None,
                                subsample:bool=True,
                                treatment:int=1,
+                               u_scale:float=0,
                                x_method:str='logistic',
                                mx_method:str='logistic',
                                m:bool=False,
-                               y:bool=False):
+                               y:bool=False,
+                               n_rate:Scalar=1,
+                               analytic=False):
     """For a given data generating process, run the plugin and doubly-robust estimators and 
     compute the MMD between them and the ground truth distribution. If no ground truth is given,
     it will be generated. Variable 'm' is passed to 'explicit_m' in the estimating functions, and 
@@ -30,7 +33,7 @@ def run_convergence_experiment(DGP,
     ('logistic'), gradient-boosted machine ('reggbm'), histogram gradient-boosted machine 
     ('histgbm'), or random forest ('forest')."""
     
-    A,M,X,Y = DGP(2*n,seed=seed,dim=dim)
+    A,M,X,Y = DGP(2*n,seed=seed,dim=dim,u_scale=u_scale)
     A_tr=A[:n,:]
     A_te=A[n:,:]
     M_tr=M[:n,:]
@@ -40,19 +43,47 @@ def run_convergence_experiment(DGP,
     Y_tr=Y[:n,:]
     Y_te=Y[n:,:]
 
-    if true_data is None:
-        print('Generating ground truth data')
-        A_truth,M_truth,X_truth,Y_truth = DGP(10000,seed=101,dim=dim,gt=True,a0=treatment)
-    else:
-        A_truth,M_truth,X_truth,Y_truth=true_data
+    if analytic and DGP.__name__ != 'DGP_binary':
+        raise Exception("Analytic ground truth only works for binary DGP.")
+
+    if not analytic:
+        if true_data is None:
+            #print('Generating ground truth data')
+            A_truth,M_truth,X_truth,Y_truth = DGP(10000,seed=101,dim=dim,gt=True,a0=treatment)
+        else:
+            A_truth,M_truth,X_truth,Y_truth=true_data
 
     if params is None:
-        print('Learning hyperparameters')
+        #print('Learning hyperparameters')
         params=learn_hyperparams(A_tr,M_tr,X_tr,Y_tr,subsample=subsample)
 
-    dr,EIF = compute_EIF_a0(A_tr,M_tr,X_tr,Y_tr,A_te,M_te,X_te,Y_te,a0=treatment,x_method=x_method,mx_method=mx_method,params=params,explicit_m=m, explicit_y=y)
-    div_dr = jnp.sqrt(MMD_dr(Y_te,Y_tr,Y_truth,EIF,dr))
+    dr,EIF = compute_EIF_a0(A_tr,M_tr,X_tr,Y_tr,A_te,M_te,X_te,Y_te,
+                            a0=treatment,x_method=x_method,mx_method=mx_method,
+                            params=params,explicit_m=m, explicit_y=y,n_rate=n_rate)
+    
 
-    plugin = compute_plugin_a0(A_tr,M_tr,X_tr,Y_tr,a0=treatment,x_method=x_method,params=params,explicit_m=m, explicit_y=y)
-    div_pi = jnp.sqrt(MMD_plugin(Y_tr,Y_truth,plugin))
+    plugin = compute_plugin_a0(A_tr,M_tr,X_tr,Y_tr,
+                               a0=treatment,x_method=x_method,
+                               params=params,explicit_m=m, explicit_y=y,n_rate=n_rate)
+    if analytic:
+        div_dr = jnp.sqrt(MoG_MMD_dr(Y_tr,Y_te,dr,EIF))
+        div_pi = jnp.sqrt(MoG_MMD_plugin(Y_tr,plugin))
+    else:
+        div_dr = jnp.sqrt(MMD_dr(Y_te,Y_tr,Y_truth,EIF,dr))
+        div_pi = jnp.sqrt(MMD_plugin(Y_tr,Y_truth,plugin))
+        
+    result_dict={'dr':div_dr,
+                 'pi':div_pi,
+                 'n':n,
+                 'seed':seed,
+                 'DGP':DGP.__name__,
+                 'dim':dim,
+                 'subsample':subsample,
+                 'a0':treatment,
+                 'u_scale':u_scale,
+                 'x_method':x_method,
+                 'mx_method':mx_method,
+                 'tabular_m':m,
+                 'tabular_y':y,
+                 'n_rate':n_rate}
     return div_dr, div_pi
