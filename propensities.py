@@ -20,6 +20,11 @@ class table_propensity:
         
     def fit(self,X:Array,A:Array):
         #fit the propensities by updating the table
+        if not np.isin(X.ravel(), np.arange(2)).all():
+            raise Exception("X must be binary for tabular propensity estimation.")
+        if not np.isin(A.ravel(), np.arange(2)).all():
+            raise Exception("A must be binary for propensity estimation.")
+            
         for i in range(2**self.xdim):
             x_val=self.opts[i,:]
             indices=np.where(np.all(X==x_val,axis=1))
@@ -33,6 +38,8 @@ class table_propensity:
     def predict_proba(self,X:Array):
         #predict probabilities using the table
         #output should give probability of A=0 and probability of A=1 for given X
+        if not np.isin(X.ravel(), np.arange(2)).all():
+            raise Exception("X must be binary for tabular propensity estimation.")
         n=X.shape[0]
         output_table=np.zeros((n,2))
         for i in range(2**self.xdim):
