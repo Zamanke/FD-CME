@@ -20,17 +20,19 @@ def compute_EIF_a0(A_tr:Array,
                    x_method:str='logistic',
                    mx_method:str='logistic',
                    params=None, 
-                   explicit_m:bool=False, 
-                   explicit_y:bool=False,
-                   n_rate:Scalar=1):
+                   tabular_m:bool=False, 
+                   tabular_y:bool=False,
+                   y_rate:Scalar=1,
+                   m_rate:Scalar=1,
+                   min_n=250):
     """compute the one-step estimator for the counterfactual mean embedding under the front door criterion.
     We can't write the mean embedding in closed form as the feature map is infinite-dimensional, so instead we calculate
     two terms which, combined with the kernels on the training and test outcomes, can then be used to evalue MMDs, sample from the
     counterfactual, etc.
     
-    setting explicit_m to True means we calculate the conditional mean embedding of m using 
+    setting tabular_m to True means we calculate the conditional mean embedding of m using 
         tabular methods instead of ridge regression. Only works if m and x are binary.
-    setting explicit_y to True means calculating the conditional mean embeddings of m and y uing
+    setting tabular_y to True means calculating the conditional mean embeddings of m and y uing
         tabular methods instead of ridge regression. Integrals involving the mean embedding of y are
         then done using tabular methods as well. Only works if m and x are binary."""
     
@@ -45,7 +47,8 @@ def compute_EIF_a0(A_tr:Array,
     elif params is not None:
         lambda_m,lambda_y,sigma_A,sigma_M,sigma_X=params
 
-    lambda_y = n_tr ** (1-n_rate) * lambda_y
+    lambda_y = (n_tr/min_n) ** (1-y_rate) * lambda_y
+    lambda_m = (n_tr/min_n) ** (1-m_rate) * lambda_m
 
     A_kernel = gaussian_kernel(sigma_A)
     M_kernel = gaussian_kernel(sigma_M)
@@ -103,7 +106,7 @@ def compute_EIF_a0(A_tr:Array,
     #compute average K_Aa matrix given x
     K_Api=jnp.outer(K_A1,p_a_x_array[:,1])+jnp.outer(K_A0,p_a_x_array[:,0])
 
-    if explicit_y:
+    if tabular_y:
         m_ax = estimate_propensity(np.array(M_tr),np.concatenate((np.array(A_tr),np.array(X_tr)),axis=1),
                                    method=mx_method)
         a0_vec=a0*jnp.ones(A_te.shape)
@@ -147,7 +150,7 @@ def compute_EIF_a0(A_tr:Array,
 
         EIF_estimate=second_term+third_term-first_term
 
-    elif explicit_m:
+    elif tabular_m:
         m_ax = estimate_propensity(np.array(M_tr),np.concatenate((np.array(A_tr),np.array(X_tr)),axis=1),
                                    method=mx_method)
         a0_vec=a0*jnp.ones(A_te.shape)
@@ -208,17 +211,19 @@ def compute_plugin_a0(A_tr:Array,
                       subsample:bool=False,
                       x_method:str='logistic',
                       params=None,
-                      explicit_m:bool=False,
-                      explicit_y:bool=False,
-                      n_rate:Scalar=1):
+                      tabular_m:bool=False,
+                      tabular_y:bool=False,
+                      y_rate:Scalar=1,
+                      m_rate:Scalar=1,
+                      min_n=250):
     """compute the plug-in estimator for the counterfactual mean embedding under the front door criterion.
     We can't write the mean embedding in closed form as the feature map is infinite-dimensional, so instead we calculate
     a term which, combined with the kernel on the training outcomes, can then be used to evalue MMDs, sample from the
     counterfactual, etc.
     
-    setting explicit_m to True means we calculate the conditional mean embedding of m using 
+    setting tabular_m to True means we calculate the conditional mean embedding of m using 
         tabular methods instead of ridge regression. Only works if m and x are binary.
-    setting explicit_y to True means calculating the conditional mean embeddings of m and y uing
+    setting tabular_y to True means calculating the conditional mean embeddings of m and y uing
         tabular methods instead of ridge regression. Integrals involving the mean embedding of y are
         then done using tabular methods as well. Only works if m and x are binary."""
         
@@ -233,7 +238,8 @@ def compute_plugin_a0(A_tr:Array,
     elif params is not None:
         lambda_m,lambda_y,sigma_A,sigma_M,sigma_X=params
 
-    lambda_y = n_tr ** (1-n_rate) * lambda_y
+    lambda_y = (n_tr/min_n) ** (1-y_rate) * lambda_y
+    lambda_m = (n_tr/min_n) ** (1-m_rate) * lambda_m
 
     A_kernel = gaussian_kernel(sigma_A)
     K_AA=A_kernel.make_distance_matrix(A_tr,A_tr)
@@ -262,7 +268,7 @@ def compute_plugin_a0(A_tr:Array,
     #compute average K_Aa matrix given x
     K_Api=jnp.outer(K_A1,p_a_x_array[:,1])+jnp.outer(K_A0,p_a_x_array[:,0])
 
-    if explicit_y:
+    if tabular_y:
         m_ax = estimate_propensity(np.array(M_tr),np.concatenate((np.array(A_tr),np.array(X_tr)),axis=1),
                                    method=x_method)
         a0_vec=a0*jnp.ones(A_tr.shape)
@@ -288,7 +294,7 @@ def compute_plugin_a0(A_tr:Array,
 
         plugin=1/n_tr * plugin_mat.sum(axis=1).reshape(-1,1)
 
-    elif explicit_m:
+    elif tabular_m:
         m_ax = estimate_propensity(np.array(M_tr),np.concatenate((np.array(A_tr),np.array(X_tr)),axis=1),
                                    method=x_method)
         a0_vec=a0*jnp.ones(A_tr.shape)
@@ -300,7 +306,7 @@ def compute_plugin_a0(A_tr:Array,
         mu_m_a0x=jnp.outer(K_M1,p_m_a0x_array[:,1])+jnp.outer(K_M0,p_m_a0x_array[:,0])
 
         plugin_mat= jnp.multiply(jnp.multiply(K_Api,mu_m_a0x),K_XX)
-        plugin_vec=1/n_tr * plugin_mat.sum(axis=1).reshape(-1,1)
+        plugin_vec= 1/n_tr * plugin_mat.sum(axis=1).reshape(-1,1)
 
         plugin=jnp.linalg.solve((K_AA_MM_XX+lambda_y*jnp.eye(n_tr)),plugin_vec)
 
@@ -308,7 +314,7 @@ def compute_plugin_a0(A_tr:Array,
         mu_m_a0x=K_MM@jnp.linalg.solve((K_AA_XX+lambda_m*jnp.eye(n_tr)),jnp.multiply(K_Aa0,K_XX))
         
         plugin_mat= jnp.multiply(jnp.multiply(K_Api,mu_m_a0x),K_XX)
-        plugin_vec=1/n_tr * plugin_mat.sum(axis=1).reshape(-1,1)
+        plugin_vec= 1/n_tr * plugin_mat.sum(axis=1).reshape(-1,1)
     
         plugin=jnp.linalg.solve((K_AA_MM_XX+lambda_y*jnp.eye(n_tr)),plugin_vec)
         
