@@ -63,7 +63,8 @@ def compute_EIF_a0(A_tr:Array,
 
     #learn propensity and density ratio functions
     a_x =estimate_propensity(np.array(A_tr),np.array(X_tr),method=x_method)
-    a_mx = estimate_propensity(np.array(A_tr),np.concatenate((np.array(X_tr),np.array(M_tr)),axis=1),method=mx_method)
+    a_mx = estimate_propensity(np.array(A_tr),np.concatenate((np.array(X_tr),np.array(M_tr)),axis=1),
+                               method=mx_method)
 
     K_A1=A_kernel.make_distance_matrix(A_tr,jnp.array([[1.]]))
     K_A0=A_kernel.make_distance_matrix(A_tr,jnp.array([[0.]]))
@@ -77,13 +78,15 @@ def compute_EIF_a0(A_tr:Array,
     p_a0_x = a0*p_a_x_array[:,1] + (1-a0)*p_a_x_array[:,0]
 
     #array of the probability of observed treatment a|x for each data point of shape (N,)
-    p_a_x = jnp.multiply(A_te.ravel(),p_a_x_array[:,1]) + jnp.multiply((jnp.ones(A_te.ravel().shape)-A_te.ravel()),p_a_x_array[:,0])
+    p_a_x = (jnp.multiply(A_te.ravel(),p_a_x_array[:,1]) 
+             + jnp.multiply((jnp.ones(A_te.ravel().shape)-A_te.ravel()),p_a_x_array[:,0]))
     
     #array of the probability of treatment a0|m,x for each data point of shape (N,)
     p_a0_mx = a0*p_a_mx_array[:,1] + (1-a0)*p_a_mx_array[:,0]
 
     #array of the probability of observed treatment a|m,x for each data point of shape (N,)
-    p_a_mx = jnp.multiply(A_te.ravel(),p_a_mx_array[:,1]) + jnp.multiply((jnp.ones(A_te.ravel().shape)-A_te.ravel()),p_a_mx_array[:,0])
+    p_a_mx = (jnp.multiply(A_te.ravel(),p_a_mx_array[:,1]) 
+              + jnp.multiply((jnp.ones(A_te.ravel().shape)-A_te.ravel()),p_a_mx_array[:,0]))
     
     #array of density ratios p(m|a0,x)/p(m|a,x) for each data point of shape (N,)
     dr_array = jnp.multiply(jnp.divide(p_a0_mx,p_a_mx),jnp.divide(p_a_x,p_a0_x))
@@ -99,10 +102,10 @@ def compute_EIF_a0(A_tr:Array,
 
     #compute average K_Aa matrix given x
     K_Api=jnp.outer(K_A1,p_a_x_array[:,1])+jnp.outer(K_A0,p_a_x_array[:,0])
-    #K_Api=K_AA@np.linalg.inv(K_XX+n_tr*lambda_a*np.eye(n_tr))@K_Xx
 
     if explicit_y:
-        m_ax = estimate_propensity(np.array(M_tr),np.concatenate((np.array(A_tr),np.array(X_tr)),axis=1),method=mx_method)
+        m_ax = estimate_propensity(np.array(M_tr),np.concatenate((np.array(A_tr),np.array(X_tr)),axis=1),
+                                   method=mx_method)
         a0_vec=a0*jnp.ones(A_te.shape)
         p_m_a0x_array=jnp.array(m_ax.predict_proba(np.concatenate((np.array(a0_vec),np.array(X_te)),axis=1)))
 
@@ -145,7 +148,8 @@ def compute_EIF_a0(A_tr:Array,
         EIF_estimate=second_term+third_term-first_term
 
     elif explicit_m:
-        m_ax = estimate_propensity(np.array(M_tr),np.concatenate((np.array(A_tr),np.array(X_tr)),axis=1),method=mx_method)
+        m_ax = estimate_propensity(np.array(M_tr),np.concatenate((np.array(A_tr),np.array(X_tr)),axis=1),
+                                   method=mx_method)
         a0_vec=a0*jnp.ones(A_te.shape)
         p_m_a0x_array=jnp.array(m_ax.predict_proba(np.concatenate((np.array(a0_vec),np.array(X_te)),axis=1)))
 
@@ -156,39 +160,41 @@ def compute_EIF_a0(A_tr:Array,
         
         K_AA_XX=jnp.multiply(K_AA,K_XX)
         K_AA_MM_XX=jnp.multiply(K_AA_XX,K_MM)
-        #R1=jnp.linalg.inv(K_AA_MM_XX+lambda_y*jnp.eye(n_tr))
         
         K_Mm_Xx=jnp.multiply(K_Xx,K_Mm)
         first_term_mat=jnp.multiply(dr_mat,jnp.multiply(K_Aa,K_Mm_Xx))
         first_term_vec=1/n_te * first_term_mat.sum(axis=1).reshape(-1,1)
 
         second_term_mat = (jnp.multiply(p_a0_x_reciprocal_mat,
-                                           (jnp.multiply(K_Api,K_Mm_Xx)-jnp.multiply(jnp.multiply(K_Api,mu_m_a0x),K_Xx))))
+                                           (jnp.multiply(K_Api,K_Mm_Xx)
+                                            -jnp.multiply(jnp.multiply(K_Api,mu_m_a0x),K_Xx))))
         second_term_vec=1/n_te * second_term_mat.sum(axis=1).reshape(-1,1)
 
         third_term_mat=jnp.multiply(jnp.multiply(K_Aa,mu_m_a0x),K_Xx)
         third_term_vec=1/n_te * third_term_mat.sum(axis=1).reshape(-1,1)
 
-        EIF_estimate=jnp.linalg.solve((K_AA_MM_XX+lambda_y*jnp.eye(n_tr)),second_term_vec+third_term_vec-first_term_vec)
+        EIF_estimate=jnp.linalg.solve((K_AA_MM_XX+lambda_y*jnp.eye(n_tr)),
+                                      second_term_vec+third_term_vec-first_term_vec)
 
     else:
         K_AA_XX=jnp.multiply(K_AA,K_XX)
         K_AA_MM_XX=jnp.multiply(K_AA_XX,K_MM)
-        #R1=jnp.linalg.inv(K_AA_MM_XX+lambda_y*jnp.eye(n_tr))
         
-        mu_m_a0x=K_MM@jnp.linalg.inv(K_AA_XX+lambda_m*jnp.eye(n_tr))@jnp.multiply(K_Aa0,K_Xx)
+        mu_m_a0x=K_MM@jnp.linalg.solve((K_AA_XX+lambda_m*jnp.eye(n_tr)),jnp.multiply(K_Aa0,K_Xx))
         K_Mm_Xx=jnp.multiply(K_Xx,K_Mm)
         first_term_mat=jnp.multiply(dr_mat,jnp.multiply(K_Aa,K_Mm_Xx))
         first_term_vec=1/n_te * first_term_mat.sum(axis=1).reshape(-1,1)
 
         second_term_mat = (jnp.multiply(p_a0_x_reciprocal_mat,
-                                           (jnp.multiply(K_Api,K_Mm_Xx)-jnp.multiply(jnp.multiply(K_Api,mu_m_a0x),K_Xx))))
+                                           (jnp.multiply(K_Api,K_Mm_Xx)
+                                            -jnp.multiply(jnp.multiply(K_Api,mu_m_a0x),K_Xx))))
         second_term_vec=1/n_te * second_term_mat.sum(axis=1).reshape(-1,1)
 
         third_term_mat=jnp.multiply(jnp.multiply(K_Aa,mu_m_a0x),K_Xx)
         third_term_vec=1/n_te * third_term_mat.sum(axis=1).reshape(-1,1)
 
-        EIF_estimate=jnp.linalg.solve((K_AA_MM_XX+lambda_y*jnp.eye(n_tr)),second_term_vec+third_term_vec-first_term_vec)
+        EIF_estimate=jnp.linalg.solve((K_AA_MM_XX+lambda_y*jnp.eye(n_tr)),
+                                      second_term_vec+third_term_vec-first_term_vec)
     
     
 
@@ -255,10 +261,10 @@ def compute_plugin_a0(A_tr:Array,
 
     #compute average K_Aa matrix given x
     K_Api=jnp.outer(K_A1,p_a_x_array[:,1])+jnp.outer(K_A0,p_a_x_array[:,0])
-    #K_Api=K_AA@np.linalg.inv(K_XX+n_tr*lambda_a*np.eye(n_tr))@K_XX
 
     if explicit_y:
-        m_ax = estimate_propensity(np.array(M_tr),np.concatenate((np.array(A_tr),np.array(X_tr)),axis=1),method=x_method)
+        m_ax = estimate_propensity(np.array(M_tr),np.concatenate((np.array(A_tr),np.array(X_tr)),axis=1),
+                                   method=x_method)
         a0_vec=a0*jnp.ones(A_tr.shape)
         p_m_a0x_array=jnp.array(m_ax.predict_proba(np.concatenate((np.array(a0_vec),np.array(X_tr)),axis=1)))
 
@@ -283,14 +289,13 @@ def compute_plugin_a0(A_tr:Array,
         plugin=1/n_tr * plugin_mat.sum(axis=1).reshape(-1,1)
 
     elif explicit_m:
-        m_ax = estimate_propensity(np.array(M_tr),np.concatenate((np.array(A_tr),np.array(X_tr)),axis=1),method=x_method)
+        m_ax = estimate_propensity(np.array(M_tr),np.concatenate((np.array(A_tr),np.array(X_tr)),axis=1),
+                                   method=x_method)
         a0_vec=a0*jnp.ones(A_tr.shape)
         p_m_a0x_array=jnp.array(m_ax.predict_proba(np.concatenate((np.array(a0_vec),np.array(X_tr)),axis=1)))
         
         K_M1=M_kernel.make_distance_matrix(M_tr,jnp.array([[1.]]))
         K_M0=M_kernel.make_distance_matrix(M_tr,jnp.array([[0.]]))
-        
-        #R1=jnp.linalg.inv(K_AA_MM_XX+lambda_y*jnp.eye(n_tr))
 
         mu_m_a0x=jnp.outer(K_M1,p_m_a0x_array[:,1])+jnp.outer(K_M0,p_m_a0x_array[:,0])
 
@@ -300,8 +305,7 @@ def compute_plugin_a0(A_tr:Array,
         plugin=jnp.linalg.solve((K_AA_MM_XX+lambda_y*jnp.eye(n_tr)),plugin_vec)
 
     else:
-        #R1=jnp.linalg.inv(K_AA_MM_XX+lambda_y*jnp.eye(n_tr))
-        mu_m_a0x=K_MM@jnp.linalg.inv(K_AA_XX+lambda_m*jnp.eye(n_tr))@jnp.multiply(K_Aa0,K_XX)
+        mu_m_a0x=K_MM@jnp.linalg.solve((K_AA_XX+lambda_m*jnp.eye(n_tr)),jnp.multiply(K_Aa0,K_XX))
         
         plugin_mat= jnp.multiply(jnp.multiply(K_Api,mu_m_a0x),K_XX)
         plugin_vec=1/n_tr * plugin_mat.sum(axis=1).reshape(-1,1)
