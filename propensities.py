@@ -45,7 +45,9 @@ class table_propensity:
         for i in range(2**self.xdim):
             x_val=self.opts[i,:]
             indices=np.where(np.all(X==x_val,axis=1))
-            probs = self.table[i,:]/self.table[i,:].sum()
+            probs = np.where(self.table[i,:].sum()!=0,
+                             self.table[i,:]/self.table[i,:].sum(),
+                             np.zeros(self.table[i,:].shape))
             output_table[indices]=probs
         return output_table
 
