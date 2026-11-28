@@ -85,5 +85,6 @@ def run_convergence_experiment(DGP,
                  'mx_method':mx_method,
                  'tabular_m':m,
                  'tabular_y':y,
-                 'n_rate':n_rate}
-    return div_dr, div_pi
+                 'n_rate':n_rate,
+                 'device':div_dr.device.platform}
+    return result_dict
