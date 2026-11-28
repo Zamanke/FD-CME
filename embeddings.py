@@ -17,14 +17,16 @@ def compute_EIF_a0(A_tr:Array,
                    Y_te:Array,
                    a0:int=1,
                    subsample:bool=True,
-                   x_method:str='logistic',
-                   mx_method:str='logistic',
+                   a_x_method:str='logistic',
+                   a_mx_method:str='logistic',
                    params=None, 
                    tabular_m:bool=False, 
                    tabular_y:bool=False,
                    y_rate:Scalar=1,
                    m_rate:Scalar=1,
-                   min_n=250):
+                   min_n=250, 
+                   a_x_rate:Scalar=1,
+                   a_mx_rate:Scalar=1):
     """compute the one-step estimator for the counterfactual mean embedding under the front door criterion.
     We can't write the mean embedding in closed form as the feature map is infinite-dimensional, so instead we calculate
     two terms which, combined with the kernels on the training and test outcomes, can then be used to evalue MMDs, sample from the
@@ -50,6 +52,9 @@ def compute_EIF_a0(A_tr:Array,
     lambda_y = (n_tr/min_n) ** (1-y_rate) * lambda_y
     lambda_m = (n_tr/min_n) ** (1-m_rate) * lambda_m
 
+    n_a_x = int(n_tr ** a_x_rate)
+    n_a_mx = int(n_tr ** a_mx_rate)
+
     A_kernel = gaussian_kernel(sigma_A)
     M_kernel = gaussian_kernel(sigma_M)
     X_kernel = gaussian_kernel(sigma_X)
@@ -64,10 +69,14 @@ def compute_EIF_a0(A_tr:Array,
     K_Mm=M_kernel.make_distance_matrix(M_tr,M_te)
     K_Aa=A_kernel.make_distance_matrix(A_tr,A_te)
 
-    #learn propensity and density ratio functions
-    a_x =estimate_propensity(np.array(A_tr),np.array(X_tr),method=x_method)
-    a_mx = estimate_propensity(np.array(A_tr),np.concatenate((np.array(X_tr),np.array(M_tr)),axis=1),
-                               method=mx_method)
+    #learn propensities
+    a_x =estimate_propensity(np.array(A_tr[:n_a_x,:]),
+                             np.array(X_tr[:n_a_x,:]),
+                             method=a_x_method)
+    
+    a_mx = estimate_propensity(np.array(A_tr[:n_a_mx,:]),
+                               np.concatenate((np.array(X_tr[:n_a_mx,:]),np.array(M_tr[:n_a_mx,:])),axis=1),
+                               method=a_mx_method)
 
     K_A1=A_kernel.make_distance_matrix(A_tr,jnp.array([[1.]]))
     K_A0=A_kernel.make_distance_matrix(A_tr,jnp.array([[0.]]))
@@ -92,7 +101,12 @@ def compute_EIF_a0(A_tr:Array,
               + jnp.multiply((jnp.ones(A_te.ravel().shape)-A_te.ravel()),p_a_mx_array[:,0]))
     
     #array of density ratios p(m|a0,x)/p(m|a,x) for each data point of shape (N,)
-    dr_array = jnp.multiply(jnp.divide(p_a0_mx,p_a_mx),jnp.divide(p_a_x,p_a0_x))
+    dr_array = jnp.multiply(jnp.where(jnp.logical_and(p_a_mx!=0, p_a0_mx !=0),
+                                      jnp.divide(p_a0_mx,p_a_mx),
+                                      1),
+                            jnp.where(jnp.logical_and(p_a_x!=0, p_a0_x!=0),
+                                      jnp.divide(p_a_x,p_a0_x),
+                                      1))
 
     #tile this density ratio n times to form an NxN matrix where each row is the dr_array vector above
     dr_mat=jnp.tile(dr_array,(n_tr,1))
@@ -108,7 +122,7 @@ def compute_EIF_a0(A_tr:Array,
 
     if tabular_y:
         m_ax = estimate_propensity(np.array(M_tr),np.concatenate((np.array(A_tr),np.array(X_tr)),axis=1),
-                                   method=mx_method)
+                                   method=a_mx_method)
         a0_vec=a0*jnp.ones(A_te.shape)
         p_m_a0x_array=jnp.array(m_ax.predict_proba(np.concatenate((np.array(a0_vec),np.array(X_te)),axis=1)))
 
@@ -152,7 +166,7 @@ def compute_EIF_a0(A_tr:Array,
 
     elif tabular_m:
         m_ax = estimate_propensity(np.array(M_tr),np.concatenate((np.array(A_tr),np.array(X_tr)),axis=1),
-                                   method=mx_method)
+                                   method=a_mx_method)
         a0_vec=a0*jnp.ones(A_te.shape)
         p_m_a0x_array=jnp.array(m_ax.predict_proba(np.concatenate((np.array(a0_vec),np.array(X_te)),axis=1)))
 
@@ -209,13 +223,14 @@ def compute_plugin_a0(A_tr:Array,
                       Y_tr:Array,
                       a0:int=1,
                       subsample:bool=False,
-                      x_method:str='logistic',
+                      a_x_method:str='logistic',
                       params=None,
                       tabular_m:bool=False,
                       tabular_y:bool=False,
                       y_rate:Scalar=1,
                       m_rate:Scalar=1,
-                      min_n=250):
+                      min_n=250,
+                      a_x_rate:Scalar=1):
     """compute the plug-in estimator for the counterfactual mean embedding under the front door criterion.
     We can't write the mean embedding in closed form as the feature map is infinite-dimensional, so instead we calculate
     a term which, combined with the kernel on the training outcomes, can then be used to evalue MMDs, sample from the
@@ -241,6 +256,8 @@ def compute_plugin_a0(A_tr:Array,
     lambda_y = (n_tr/min_n) ** (1-y_rate) * lambda_y
     lambda_m = (n_tr/min_n) ** (1-m_rate) * lambda_m
 
+    n_a_x = int(n_tr ** a_x_rate)
+
     A_kernel = gaussian_kernel(sigma_A)
     K_AA=A_kernel.make_distance_matrix(A_tr,A_tr)
     M_kernel = gaussian_kernel(sigma_M)
@@ -252,9 +269,9 @@ def compute_plugin_a0(A_tr:Array,
     K_AA_MM_XX=jnp.multiply(K_AA_XX,K_MM)
 
     #learn propensity and density ratio functions
-    a_x =estimate_propensity(np.array(A_tr),np.array(X_tr),method=x_method)
-
-    #a_mx = estimate_propensity(np.array(A_tr),np.concatenate((np.array(X_tr),np.array(M_tr)),axis=1))
+    a_x =estimate_propensity(np.array(A_tr[:n_a_x,:]),
+                             np.array(X_tr[:n_a_x,:]),
+                             method=a_x_method)
     
     K_A1=A_kernel.make_distance_matrix(A_tr,jnp.array([[1.]]))
     K_A0=A_kernel.make_distance_matrix(A_tr,jnp.array([[0.]]))
@@ -270,7 +287,7 @@ def compute_plugin_a0(A_tr:Array,
 
     if tabular_y:
         m_ax = estimate_propensity(np.array(M_tr),np.concatenate((np.array(A_tr),np.array(X_tr)),axis=1),
-                                   method=x_method)
+                                   method=a_x_method)
         a0_vec=a0*jnp.ones(A_tr.shape)
         p_m_a0x_array=jnp.array(m_ax.predict_proba(np.concatenate((np.array(a0_vec),np.array(X_tr)),axis=1)))
 
@@ -296,7 +313,7 @@ def compute_plugin_a0(A_tr:Array,
 
     elif tabular_m:
         m_ax = estimate_propensity(np.array(M_tr),np.concatenate((np.array(A_tr),np.array(X_tr)),axis=1),
-                                   method=x_method)
+                                   method=a_x_method)
         a0_vec=a0*jnp.ones(A_tr.shape)
         p_m_a0x_array=jnp.array(m_ax.predict_proba(np.concatenate((np.array(a0_vec),np.array(X_tr)),axis=1)))
         
