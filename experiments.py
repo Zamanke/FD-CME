@@ -23,8 +23,14 @@ def run_convergence_experiment(DGP,
                                mx_method:str='logistic',
                                m:bool=False,
                                y:bool=False,
-                               n_rate:Scalar=1,
-                               analytic=False):
+                               y_rate:Scalar=1,
+                               m_rate:Scalar=1,
+                               min_n=250,
+                               a_x_rate:Scalar=1,
+                               a_mx_rate:Scalar=1,
+                               analytic:bool=False, 
+                               return_dict=True,
+                               crossfit=False):
     """For a given data generating process, run the plugin and doubly-robust estimators and 
     compute the MMD between them and the ground truth distribution. If no ground truth is given,
     it will be generated. Variable 'm' is passed to 'explicit_m' in the estimating functions, and 
@@ -57,22 +63,47 @@ def run_convergence_experiment(DGP,
         #print('Learning hyperparameters')
         params=learn_hyperparams(A_tr,M_tr,X_tr,Y_tr,subsample=subsample)
 
-    dr,EIF = compute_EIF_a0(A_tr,M_tr,X_tr,Y_tr,A_te,M_te,X_te,Y_te,
-                            a0=treatment,x_method=x_method,mx_method=mx_method,
-                            params=params,explicit_m=m, explicit_y=y,n_rate=n_rate)
+    if not crossfit:
+        dr,EIF = compute_EIF_a0(A_tr,M_tr,X_tr,Y_tr,A_te,M_te,X_te,Y_te,
+                            a0=treatment,a_x_method=x_method,a_mx_method=mx_method,
+                            params=params,tabular_m=m, tabular_y=y,y_rate=y_rate,m_rate=m_rate,
+                            min_n=min_n,a_x_rate=a_x_rate,a_mx_rate=a_mx_rate)
     
 
-    plugin = compute_plugin_a0(A_tr,M_tr,X_tr,Y_tr,
-                               a0=treatment,x_method=x_method,
-                               params=params,explicit_m=m, explicit_y=y,n_rate=n_rate)
-    if analytic:
-        div_dr = jnp.sqrt(MoG_MMD_dr(Y_tr,Y_te,dr,EIF))
-        div_pi = jnp.sqrt(MoG_MMD_plugin(Y_tr,plugin))
+        plugin = compute_plugin_a0(A_tr,M_tr,X_tr,Y_tr,
+                               a0=treatment,a_x_method=x_method,
+                               params=params,tabular_m=m, tabular_y=y,y_rate=y_rate,m_rate=m_rate,
+                            min_n=min_n,a_x_rate=a_x_rate)
+        if analytic:
+            div_dr = jnp.sqrt(MoG_MMD_dr(Y_tr,Y_te,dr,EIF))
+            div_pi = jnp.sqrt(MoG_MMD_plugin(Y_tr,plugin))
+        else:
+            div_dr = jnp.sqrt(MMD_dr(Y_te,Y_tr,Y_truth,EIF,dr))
+            div_pi = jnp.sqrt(MMD_plugin(Y_tr,Y_truth,plugin))
+
     else:
-        div_dr = jnp.sqrt(MMD_dr(Y_te,Y_tr,Y_truth,EIF,dr))
-        div_pi = jnp.sqrt(MMD_plugin(Y_tr,Y_truth,plugin))
-        
-    result_dict={'dr':div_dr,
+        dr_1,EIF_1 = compute_EIF_a0(A_tr,M_tr,X_tr,Y_tr,A_te,M_te,X_te,Y_te,
+                            a0=treatment,a_x_method=x_method,a_mx_method=mx_method,
+                            params=params,tabular_m=m, tabular_y=y,y_rate=y_rate,m_rate=m_rate,
+                            min_n=min_n,a_x_rate=a_x_rate,a_mx_rate=a_mx_rate)
+        dr_2,EIF_2 = compute_EIF_a0(A_te,M_te,X_te,Y_te,A_tr,M_tr,X_tr,Y_tr,
+                            a0=treatment,a_x_method=x_method,a_mx_method=mx_method,
+                            params=params,tabular_m=m, tabular_y=y,y_rate=y_rate,m_rate=m_rate,
+                            min_n=min_n,a_x_rate=a_x_rate,a_mx_rate=a_mx_rate)
+    
+        plugin = compute_plugin_a0(A_tr,M_tr,X_tr,Y_tr,
+                               a0=treatment,a_x_method=x_method,
+                               params=params,tabular_m=m, tabular_y=y,y_rate=y_rate,m_rate=m_rate,
+                            min_n=min_n,a_x_rate=a_x_rate)
+        if analytic:
+            div_dr = jnp.sqrt(MoG_MMD_dr(Y_tr,Y_te,0.5*(dr_1+EIF_2),0.5*(dr_2+EIF_1)))
+            div_pi = jnp.sqrt(MoG_MMD_plugin(Y_tr,plugin))
+        else:
+            div_dr = jnp.sqrt(MMD_dr(Y_te,Y_tr,Y_truth,0.5*(EIF_1+dr_2),0.5*(dr_1+EIF_2)))
+            div_pi = jnp.sqrt(MMD_plugin(Y_tr,Y_truth,plugin))
+
+    if return_dict:
+        result_dict={'dr':div_dr,
                  'pi':div_pi,
                  'n':n,
                  'seed':seed,
@@ -85,6 +116,14 @@ def run_convergence_experiment(DGP,
                  'mx_method':mx_method,
                  'tabular_m':m,
                  'tabular_y':y,
-                 'n_rate':n_rate,
-                 'device':div_dr.device.platform}
-    return result_dict
+                 'y_rate':y_rate,
+                 'm_rate':m_rate,
+                 'min_n':min_n,
+                 'a_x_rate':a_x_rate,
+                 'a_mx_rate':a_mx_rate,
+                 'analytic':analytic,
+                 'device':div_dr.device.platform,
+                 'crossfit':crossfit}
+        return result_dict
+    else:
+        return div_dr,div_pi
