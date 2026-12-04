@@ -70,16 +70,16 @@ def run_convergence_experiment(DGP,
                             min_n=min_n,a_x_rate=a_x_rate,a_mx_rate=a_mx_rate)
     
 
-        plugin = compute_plugin_a0(A_tr,M_tr,X_tr,Y_tr,
+        plugin = compute_plugin_a0(A,M,X,Y,
                                a0=treatment,a_x_method=x_method,
                                params=params,tabular_m=m, tabular_y=y,y_rate=y_rate,m_rate=m_rate,
                             min_n=min_n,a_x_rate=a_x_rate)
         if analytic:
             div_dr = jnp.sqrt(MoG_MMD_dr(Y_tr,Y_te,dr,EIF))
-            div_pi = jnp.sqrt(MoG_MMD_plugin(Y_tr,plugin))
+            div_pi = jnp.sqrt(MoG_MMD_plugin(Y,plugin))
         else:
             div_dr = jnp.sqrt(MMD_dr(Y_te,Y_tr,Y_truth,EIF,dr))
-            div_pi = jnp.sqrt(MMD_plugin(Y_tr,Y_truth,plugin))
+            div_pi = jnp.sqrt(MMD_plugin(Y,Y_truth,plugin))
 
     else:
         dr_1,EIF_1 = compute_EIF_a0(A_tr,M_tr,X_tr,Y_tr,A_te,M_te,X_te,Y_te,
@@ -91,16 +91,16 @@ def run_convergence_experiment(DGP,
                             params=params,tabular_m=m, tabular_y=y,y_rate=y_rate,m_rate=m_rate,
                             min_n=min_n,a_x_rate=a_x_rate,a_mx_rate=a_mx_rate)
     
-        plugin = compute_plugin_a0(A_tr,M_tr,X_tr,Y_tr,
+        plugin = compute_plugin_a0(A,M,X,Y,
                                a0=treatment,a_x_method=x_method,
                                params=params,tabular_m=m, tabular_y=y,y_rate=y_rate,m_rate=m_rate,
                             min_n=min_n,a_x_rate=a_x_rate)
         if analytic:
             div_dr = jnp.sqrt(MoG_MMD_dr(Y_tr,Y_te,0.5*(dr_1+EIF_2),0.5*(dr_2+EIF_1)))
-            div_pi = jnp.sqrt(MoG_MMD_plugin(Y_tr,plugin))
+            div_pi = jnp.sqrt(MoG_MMD_plugin(Y,plugin))
         else:
             div_dr = jnp.sqrt(MMD_dr(Y_te,Y_tr,Y_truth,0.5*(EIF_1+dr_2),0.5*(dr_1+EIF_2)))
-            div_pi = jnp.sqrt(MMD_plugin(Y_tr,Y_truth,plugin))
+            div_pi = jnp.sqrt(MMD_plugin(Y,Y_truth,plugin))
 
     if return_dict:
         result_dict={'dr':div_dr,

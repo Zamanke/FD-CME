@@ -215,7 +215,7 @@ def compute_EIF_a0(A_tr:Array,
     
     
 
-    return dr_array/n_te,EIF_estimate
+    return (dr_array/n_te).reshape(-1,1),EIF_estimate.reshape(-1,1)
 
 def compute_plugin_a0(A_tr:Array,
                       M_tr:Array,
@@ -335,7 +335,7 @@ def compute_plugin_a0(A_tr:Array,
     
         plugin=jnp.linalg.solve((K_AA_MM_XX+lambda_y*jnp.eye(n_tr)),plugin_vec)
         
-    return plugin
+    return plugin.reshape(-1,1)
 
 def MMD(X:Array,
         Y:Array):
