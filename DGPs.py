@@ -63,7 +63,7 @@ def DGP_univariate(n: int,
         prob_matrix=jnp.pow(jnp.ones((n,1))+jnp.exp(logit_matrix),-1)
         A=jax.random.binomial(key_a,1,prob_matrix)
 
-    M=(3*jnp.ones((n,1))-2.5*k*A)*jax.random.normal(key_m,shape=(n,1))+X+3*k*A
+    M=(3*jnp.ones((n,1))-2*k*A)*jax.random.normal(key_m,shape=(n,1))+X+3*k*A
 
     Y=M+X+U+jax.random.normal(key_y,shape=(n,1))
     return A,M,X,Y
