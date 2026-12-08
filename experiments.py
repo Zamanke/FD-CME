@@ -10,6 +10,20 @@ from utils import Array,Scalar
 from KRR_utils import learn_hyperparams
 from embeddings import compute_EIF_a0, compute_plugin_a0, MMD, MMD_plugin, MMD_dr, MoG_MMD, MoG_MMD_plugin, MoG_MMD_dr, KTE
 
+def analytic_DGP_quantities(DGP_name, u_scale):
+    if DGP_name == 'DGP_binary':
+        means = jnp.array([0.,1.,2.])
+        variances = (u_scale**2+1)*jnp.ones((3,))
+        p2 = 0.5/(1+jnp.exp(2))
+        probs = jnp.array([0.25, 0.75-p2, p2])
+
+    elif DGP_name == 'DGP_univariate':
+        means = jnp.array([3.,])
+        variances = (u_scale**2+1+1+2)*jnp.ones([1,])
+        probs = jnp.ones([1,])
+
+    return means, variances, probs
+
 def run_convergence_experiment(DGP,
                                n:int,
                                seed:int=0,
@@ -30,7 +44,7 @@ def run_convergence_experiment(DGP,
                                a_mx_rate:Scalar=1,
                                analytic:bool=False, 
                                return_dict=True,
-                               crossfit=False):
+                               crossfit=True):
     """For a given data generating process, run the plugin and doubly-robust estimators and 
     compute the MMD between them and the ground truth distribution. If no ground truth is given,
     it will be generated. Variable 'm' is passed to 'explicit_m' in the estimating functions, and 
@@ -49,8 +63,8 @@ def run_convergence_experiment(DGP,
     Y_tr=Y[:n,:]
     Y_te=Y[n:,:]
 
-    if analytic and DGP.__name__ != 'DGP_binary':
-        raise Exception("Analytic ground truth only works for binary DGP.")
+    if analytic and DGP.__name__ != ('DGP_binary' or 'DGP_univariate'):
+        raise Exception("Analytic ground truth only works for binary or univariate DGP.")
 
     if not analytic:
         if true_data is None:
