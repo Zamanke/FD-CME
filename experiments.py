@@ -63,7 +63,7 @@ def run_convergence_experiment(DGP,
     Y_tr=Y[:n,:]
     Y_te=Y[n:,:]
 
-    if analytic and DGP.__name__ != ('DGP_binary' or 'DGP_univariate'):
+    if analytic and not ((DGP.__name__ == 'DGP_binary') or (DGP.__name__ == 'DGP_univariate')):
         raise Exception("Analytic ground truth only works for binary or univariate DGP.")
 
     if not analytic:
@@ -72,6 +72,8 @@ def run_convergence_experiment(DGP,
             A_truth,M_truth,X_truth,Y_truth = DGP(10000,seed=101,dim=dim,gt=True,a0=treatment)
         else:
             A_truth,M_truth,X_truth,Y_truth=true_data
+    else:
+        means,variances,probs=analytic_DGP_quantities(DGP.__name__,u_scale)
 
     if params is None:
         #print('Learning hyperparameters')
@@ -89,8 +91,8 @@ def run_convergence_experiment(DGP,
                                params=params,tabular_m=m, tabular_y=y,y_rate=y_rate,m_rate=m_rate,
                             min_n=min_n,a_x_rate=a_x_rate)
         if analytic:
-            div_dr = jnp.sqrt(MoG_MMD_dr(Y_tr,Y_te,dr,EIF))
-            div_pi = jnp.sqrt(MoG_MMD_plugin(Y,plugin))
+            div_dr = jnp.sqrt(MoG_MMD_dr(Y_tr,Y_te,dr,EIF,means,variances,probs))
+            div_pi = jnp.sqrt(MoG_MMD_plugin(Y,plugin,means,variances,probs))
         else:
             div_dr = jnp.sqrt(MMD_dr(Y_te,Y_tr,Y_truth,EIF,dr))
             div_pi = jnp.sqrt(MMD_plugin(Y,Y_truth,plugin))
@@ -110,8 +112,8 @@ def run_convergence_experiment(DGP,
                                params=params,tabular_m=m, tabular_y=y,y_rate=y_rate,m_rate=m_rate,
                             min_n=min_n,a_x_rate=a_x_rate)
         if analytic:
-            div_dr = jnp.sqrt(MoG_MMD_dr(Y_tr,Y_te,0.5*(dr_1+EIF_2),0.5*(dr_2+EIF_1)))
-            div_pi = jnp.sqrt(MoG_MMD_plugin(Y,plugin))
+            div_dr = jnp.sqrt(MoG_MMD_dr(Y_tr,Y_te,0.5*(dr_1+EIF_2),0.5*(dr_2+EIF_1),means,variances,probs))
+            div_pi = jnp.sqrt(MoG_MMD_plugin(Y,plugin,means,variances,probs))
         else:
             div_dr = jnp.sqrt(MMD_dr(Y_te,Y_tr,Y_truth,0.5*(EIF_1+dr_2),0.5*(dr_1+EIF_2)))
             div_pi = jnp.sqrt(MMD_plugin(Y,Y_truth,plugin))

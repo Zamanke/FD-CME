@@ -6,6 +6,7 @@ from propensities import estimate_propensity
 from kernels import gaussian_kernel
 from utils import Array,Scalar
 from KRR_utils import KRR,ard_median_heuristic,iso_median_heuristic,optimise,optimise_lambda, learn_hyperparams
+from jax import vmap
 
 def compute_EIF_a0(A_tr:Array,
                    M_tr:Array,
@@ -387,67 +388,70 @@ def MMD_dr(Y_te:Array,
     third_term = K_truth_truth.mean()
     return first_term - second_term + third_term
 
-def MoG_MMD(X):
+def K_P(x,mu,sigma,bandwidth):
+    return (1+sigma/bandwidth)**(-1/2)*jnp.exp(-1/2*(x[:,None]-mu)**2/(sigma+bandwidth))
 
-    #hard-coded values for DGP_binary under a0=1
-    means=jnp.array([0.,1.,2.])
-    p2 = 0.5/(1+jnp.exp(2))
-    probs = jnp.array([0.25, 0.75-p2, p2])
-    sigma=1
+def expression(mu,sigma,xi,phi,bandwidth):
+    return ((1+sigma/bandwidth)*(1+phi/(bandwidth+sigma)))**(-1/2)*jnp.exp(-1/2*(mu-xi)**2/(bandwidth+sigma+phi))
+
+def third_term(mu_list,sigma_list,probs,bandwidth):
+    arr=vmap(vmap(expression, 
+                             (0,0,None,None,None)), 
+                        (None,None,0,0,None))(mu_list,sigma_list,mu_list,sigma_list,bandwidth)
+    return probs.T@arr@probs
+
+def MoG_MMD(X,means,variances,probs,bandwidth=1):
+
+    if bandwidth is None:
+        bandwidth=ard_median_heuristic(X)
     
-    kernel=gaussian_kernel(sigma)
+    kernel=gaussian_kernel(bandwidth)
     K_tr_tr = kernel.make_distance_matrix(X,X)
 
     first_term = K_tr_tr.mean()
     
-    K_P_vec=jnp.exp(-(X[:, None]-means)**2/4)/jnp.sqrt(2) @ probs
+    K_P_vec=K_P(X,means,variances,bandwidth**2) @ probs
     second_term = 2*K_P_vec.mean()
 
-    third_term = probs @ (jnp.exp(-jnp.subtract.outer(means, means)**2/6)/jnp.sqrt(3)) @ probs
-    return first_term - second_term + third_term
+    third = third_term(means,variances,probs,bandwidth**2)
+    return first_term - second_term + third
 
-def MoG_MMD_plugin(Y,plugin_estimate):
+def MoG_MMD_plugin(Y,plugin_estimate,means,variances,probs,bandwidth=1):
     #MMD based on plugin mean embedding for distribution P and sample from distribution Q
 
-    #hard-coded values for DGP_binary under a0=1
-    means=jnp.array([0.,1.,2.])
-    p2 = 0.5/(1+jnp.exp(2))
-    probs = jnp.array([0.25, 0.75-p2, p2])
-    sigma=1
+    if bandwidth is None:
+        bandwidth=ard_median_heuristic(Y)
     
-    kernel=gaussian_kernel(sigma)
+    kernel=gaussian_kernel(bandwidth)
     K_tr_tr = kernel.make_distance_matrix(Y, Y)
 
     first_term = (plugin_estimate.T @ K_tr_tr @ plugin_estimate).mean()
 
-    K_P_vec=jnp.exp(-(Y[:, None]-means)**2/4)/jnp.sqrt(2) @ probs
+    K_P_vec=K_P(Y,means,variances,bandwidth**2) @ probs
     
     second_term = 2*(plugin_estimate.T @ K_P_vec).mean()
-    third_term = probs @ (jnp.exp(-jnp.subtract.outer(means, means)**2/6)/jnp.sqrt(3)) @ probs
+    third = third_term(means,variances,probs,bandwidth**2)
     
-    return first_term - second_term + third_term
+    return first_term - second_term + third
 
-def MoG_MMD_dr(Y_tr,Y_te,dr,EIF_estimate):
+def MoG_MMD_dr(Y_tr,Y_te,dr,EIF_estimate,means,variances,probs,bandwidth=1):
 
-    #hard-coded values for DGP_binary under a0=1
-    means=jnp.array([0.,1.,2.])
-    p2 = 0.5/(1+jnp.exp(2))
-    probs = jnp.array([0.25, 0.75-p2, p2])
-    sigma=1
+    if bandwidth is None:
+        bandwidth=ard_median_heuristic(jnp.concatenate((Y_tr,Y_te)))
 
-    kernel=gaussian_kernel(sigma)
+    kernel=gaussian_kernel(bandwidth)
     
     K_tr_tr = kernel.make_distance_matrix(Y_tr, Y_tr)
     K_tr_te = kernel.make_distance_matrix(Y_tr,Y_te)
     K_te_te = kernel.make_distance_matrix(Y_te,Y_te)
     
-    K_P_tr=jnp.exp(-(Y_tr[:, None]-means)**2/4)/jnp.sqrt(2) @ probs
-    K_P_te=jnp.exp(-(Y_te[:, None]-means)**2/4)/jnp.sqrt(2) @ probs
+    K_P_tr=K_P(Y_tr,means,variances,bandwidth**2) @ probs
+    K_P_te=K_P(Y_te,means,variances,bandwidth**2) @ probs
     
     first_term = (EIF_estimate.T @ K_tr_tr @ EIF_estimate).mean() + (dr.T @ K_te_te @ dr).mean() + (EIF_estimate.T @ K_tr_te @ dr).mean() + (dr.T @ K_tr_te.T @ EIF_estimate).mean()
     second_term = 2*(dr.T @ K_P_te).mean() + 2*(EIF_estimate.T @ K_P_tr).mean()
-    third_term = probs @ (jnp.exp(-jnp.subtract.outer(means, means)**2/6)/jnp.sqrt(3)) @ probs
-    return first_term - second_term + third_term
+    third = third_term(means,variances,probs,bandwidth**2)
+    return first_term - second_term + third
 
 def KTE(A_1,M_1,X_1,Y_1,A_2,M_2,X_2,Y_2,x_method='logistic',mx_method='logistic',subsample=True,params=None):
     """computes the test statistic from the doubly robust kernel treatment effects test"""
