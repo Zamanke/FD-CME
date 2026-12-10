@@ -19,7 +19,7 @@ def analytic_DGP_quantities(DGP_name, u_scale):
 
     elif DGP_name == 'DGP_univariate':
         means = jnp.array([3.,])
-        variances = (u_scale**2+1+1+2)*jnp.ones([1,])
+        variances = (u_scale**2+6)*jnp.ones([1,])
         probs = jnp.ones([1,])
 
     return means, variances, probs
