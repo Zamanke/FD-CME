@@ -67,6 +67,7 @@ def run_convergence_experiment(DGP,
         raise Exception("Analytic ground truth only works for binary or univariate DGP.")
 
     if not analytic:
+        means,variances,probs=(None,None,None)
         if true_data is None:
             #print('Generating ground truth data')
             A_truth,M_truth,X_truth,Y_truth = DGP(10000,seed=101,dim=dim,gt=True,a0=treatment)
@@ -139,7 +140,7 @@ def run_convergence_experiment(DGP,
                  'a_mx_rate':a_mx_rate,
                  'analytic':analytic,
                  'device':div_dr.device.platform,
-                 'crossfit':crossfit}
+                 'crossfit':crossfit,'means':means,'variances':variances,'probs':probs}
         return result_dict
     else:
         return div_dr,div_pi
