@@ -59,7 +59,7 @@ def DGP_univariate(n: int,
     if gt:
         A=a0*jnp.ones((n,1))
     else:
-        logit_matrix=3*X+U
+        logit_matrix=0.3*X+U
         prob_matrix=jnp.pow(jnp.ones((n,1))+jnp.exp(logit_matrix),-1)
         A=jax.random.binomial(key_a,1,prob_matrix)
 

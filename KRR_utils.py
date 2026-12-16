@@ -153,7 +153,8 @@ def optimise(learner,
              step_size:float = 1e-2, 
              subsampling:bool=False,
              subsamples:int=1000,
-             rng_key:Array=None):
+             rng_key:Array=None,
+             verbose=False):
     """
         Gradient-based tuning of functional hyperparameters by K-fold
         kernel-RKHS CV risk.
@@ -208,6 +209,9 @@ def optimise(learner,
 
     _,params_list=jax.lax.scan(one_step,dummy,jnp.arange(step_num))
 
+    if verbose:
+        print(CV_loss(params_list[-1]))
+
     return params_list[-1]
     
 
@@ -220,7 +224,8 @@ def optimise_lambda(learner,
                     step_size:float = 1e-2, 
                     subsampling:bool=False,
                     subsamples:int=1000,
-                    rng_key:Array=None):
+                    rng_key:Array=None,
+                    verbose=False):
     """
         Gradient-based tuning of functional hyperparameters by K-fold
         kernel-RKHS CV risk.
@@ -277,13 +282,21 @@ def optimise_lambda(learner,
 
     _,params_list=jax.lax.scan(one_step,dummy,jnp.arange(step_num))
 
+    if verbose:
+        print(CV_loss(params_list[-1]))
+
     return params_list[-1]
 
 def learn_hyperparams(A_tr:Array,
                       M_tr:Array,
                       X_tr:Array,
                       Y_tr:Array,
-                      subsample:bool=True):
+                      subsample:bool=True,
+                      subsamples:int=1000,
+                      nfolds:int=3,
+                      step_num:int=100,
+                      step_size:float=1e-2,
+                      verbose=False):
     """automated loop for learning kernel lengthscales and regression regularisation hyperparameters"""
     n_tr=Y_tr.shape[0]
     d_m=M_tr.shape[1]
@@ -294,7 +307,11 @@ def learn_hyperparams(A_tr:Array,
 
     kernel=gaussian_kernel(ard_median_heuristic(Y_tr))
     jax_ridge = KRR(kernel)
-    hyperparams=jnp.exp(optimise(jax_ridge,AMX,Y_tr,subsampling=subsample))
+    hyperparams=jnp.exp(optimise(jax_ridge,AMX,Y_tr,subsampling=subsample,
+                                 nfolds=nfolds,
+                                 step_num=step_num,
+                                 step_size=step_size,
+                                 subsamples=subsamples,verbose=verbose))
     lambda_y=hyperparams[0]*jnp.ones((1,))
     sigma_A=hyperparams[1]*jnp.ones((1,))
     sigma_M=hyperparams[2:2+d_m]*jnp.ones((d_m,))
@@ -311,7 +328,11 @@ def learn_hyperparams(A_tr:Array,
     K_XX=X_kernel.make_distance_matrix(X_tr,X_tr)
     
     jax_M_ridge=KRR(M_kernel)
-    lambda_m=jnp.exp(optimise_lambda(jax_M_ridge,AX,M_tr,sigma_AX,subsampling=subsample))
+    lambda_m=jnp.exp(optimise_lambda(jax_M_ridge,AX,M_tr,sigma_AX,subsampling=subsample,
+                                 nfolds=nfolds,
+                                 step_num=step_num,
+                                 step_size=step_size,
+                                 subsamples=subsamples,verbose=verbose))
     
     return lambda_m,lambda_y,sigma_A,sigma_M,sigma_X
 

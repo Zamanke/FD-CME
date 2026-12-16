@@ -44,7 +44,8 @@ def run_convergence_experiment(DGP,
                                a_mx_rate:Scalar=1,
                                analytic:bool=False, 
                                return_dict=True,
-                               crossfit=True):
+                               crossfit=True,
+                               clip_propensities=0):
     """For a given data generating process, run the plugin and doubly-robust estimators and 
     compute the MMD between them and the ground truth distribution. If no ground truth is given,
     it will be generated. Variable 'm' is passed to 'explicit_m' in the estimating functions, and 
@@ -84,13 +85,13 @@ def run_convergence_experiment(DGP,
         dr,EIF = compute_EIF_a0(A_tr,M_tr,X_tr,Y_tr,A_te,M_te,X_te,Y_te,
                             a0=treatment,a_x_method=x_method,a_mx_method=mx_method,
                             params=params,tabular_m=m, tabular_y=y,y_rate=y_rate,m_rate=m_rate,
-                            min_n=min_n,a_x_rate=a_x_rate,a_mx_rate=a_mx_rate)
+                            min_n=min_n,a_x_rate=a_x_rate,a_mx_rate=a_mx_rate,clip_propensities=clip_propensities)
     
 
         plugin = compute_plugin_a0(A,M,X,Y,
                                a0=treatment,a_x_method=x_method,
                                params=params,tabular_m=m, tabular_y=y,y_rate=y_rate,m_rate=m_rate,
-                            min_n=min_n,a_x_rate=a_x_rate)
+                            min_n=min_n,a_x_rate=a_x_rate,clip_propensities=clip_propensities)
         if analytic:
             div_dr = jnp.sqrt(MoG_MMD_dr(Y_tr,Y_te,dr,EIF,means,variances,probs))
             div_pi = jnp.sqrt(MoG_MMD_plugin(Y,plugin,means,variances,probs))
@@ -102,16 +103,16 @@ def run_convergence_experiment(DGP,
         dr_1,EIF_1 = compute_EIF_a0(A_tr,M_tr,X_tr,Y_tr,A_te,M_te,X_te,Y_te,
                             a0=treatment,a_x_method=x_method,a_mx_method=mx_method,
                             params=params,tabular_m=m, tabular_y=y,y_rate=y_rate,m_rate=m_rate,
-                            min_n=min_n,a_x_rate=a_x_rate,a_mx_rate=a_mx_rate)
+                            min_n=min_n,a_x_rate=a_x_rate,a_mx_rate=a_mx_rate,clip_propensities=clip_propensities)
         dr_2,EIF_2 = compute_EIF_a0(A_te,M_te,X_te,Y_te,A_tr,M_tr,X_tr,Y_tr,
                             a0=treatment,a_x_method=x_method,a_mx_method=mx_method,
                             params=params,tabular_m=m, tabular_y=y,y_rate=y_rate,m_rate=m_rate,
-                            min_n=min_n,a_x_rate=a_x_rate,a_mx_rate=a_mx_rate)
+                            min_n=min_n,a_x_rate=a_x_rate,a_mx_rate=a_mx_rate,clip_propensities=clip_propensities)
     
         plugin = compute_plugin_a0(A,M,X,Y,
                                a0=treatment,a_x_method=x_method,
                                params=params,tabular_m=m, tabular_y=y,y_rate=y_rate,m_rate=m_rate,
-                            min_n=min_n,a_x_rate=a_x_rate)
+                            min_n=min_n,a_x_rate=a_x_rate,clip_propensities=clip_propensities)
         if analytic:
             div_dr = jnp.sqrt(MoG_MMD_dr(Y_tr,Y_te,0.5*(dr_1+EIF_2),0.5*(dr_2+EIF_1),means,variances,probs))
             div_pi = jnp.sqrt(MoG_MMD_plugin(Y,plugin,means,variances,probs))
@@ -140,7 +141,11 @@ def run_convergence_experiment(DGP,
                  'a_mx_rate':a_mx_rate,
                  'analytic':analytic,
                  'device':div_dr.device.platform,
-                 'crossfit':crossfit,'means':means,'variances':variances,'probs':probs}
+                 'crossfit':crossfit,
+                 'means':means,
+                 'variances':variances,
+                 'probs':probs,
+                 'clip_propensities':clip_propensities}
         return result_dict
     else:
         return div_dr,div_pi

@@ -1,7 +1,6 @@
 import jax
 import jax.numpy as jnp
 import numpy as np
-from kernel_herding import kernel_herding_EIF, kernel_herding_plugin
 from propensities import estimate_propensity
 from kernels import gaussian_kernel
 from utils import Array,Scalar
@@ -27,7 +26,8 @@ def compute_EIF_a0(A_tr:Array,
                    m_rate:Scalar=1,
                    min_n=250, 
                    a_x_rate:Scalar=1,
-                   a_mx_rate:Scalar=1):
+                   a_mx_rate:Scalar=1,
+                   clip_propensities=0):
     """compute the one-step estimator for the counterfactual mean embedding under the front door criterion.
     We can't write the mean embedding in closed form as the feature map is infinite-dimensional, so instead we calculate
     two terms which, combined with the kernels on the training and test outcomes, can then be used to evalue MMDs, sample from the
@@ -56,6 +56,7 @@ def compute_EIF_a0(A_tr:Array,
     n_a_x = int(n_tr ** a_x_rate)
     n_a_mx = int(n_tr ** a_mx_rate)
 
+    
     A_kernel = gaussian_kernel(sigma_A)
     M_kernel = gaussian_kernel(sigma_M)
     X_kernel = gaussian_kernel(sigma_X)
@@ -84,8 +85,16 @@ def compute_EIF_a0(A_tr:Array,
     K_Aa0=A_kernel.make_distance_matrix(A_tr,a0*jnp.ones(A_te.shape))
 
     #array of probabilities of each treatment a for each data point of shape (N,2)
-    p_a_x_array=jnp.array(a_x.predict_proba(np.array(X_te)))
-    p_a_mx_array=jnp.array(a_mx.predict_proba(np.concatenate((np.array(X_te),np.array(M_te)),axis=1)))
+    p_a_x_array=jnp.maximum(
+            jnp.minimum(
+                jnp.array(a_x.predict_proba(np.array(X_te))),
+                1-clip_propensities),
+            clip_propensities)
+    p_a_mx_array=jnp.maximum(
+            jnp.minimum(
+                jnp.array(a_mx.predict_proba(np.concatenate((np.array(X_te),np.array(M_te)),axis=1))),
+                1-clip_propensities),
+            clip_propensities)
     
     #array of the probability of treatment a0|x for each data point of shape (N,)
     p_a0_x = a0*p_a_x_array[:,1] + (1-a0)*p_a_x_array[:,0]
@@ -231,7 +240,8 @@ def compute_plugin_a0(A_tr:Array,
                       y_rate:Scalar=1,
                       m_rate:Scalar=1,
                       min_n=250,
-                      a_x_rate:Scalar=1):
+                      a_x_rate:Scalar=1,
+                      clip_propensities=0):
     """compute the plug-in estimator for the counterfactual mean embedding under the front door criterion.
     We can't write the mean embedding in closed form as the feature map is infinite-dimensional, so instead we calculate
     a term which, combined with the kernel on the training outcomes, can then be used to evalue MMDs, sample from the
@@ -278,8 +288,11 @@ def compute_plugin_a0(A_tr:Array,
     K_A0=A_kernel.make_distance_matrix(A_tr,jnp.array([[0.]]))
     K_Aa0=A_kernel.make_distance_matrix(A_tr,a0*jnp.ones(A_tr.shape))
 
-
-    p_a_x_array=jnp.array(a_x.predict_proba(np.array(X_tr)))
+    p_a_x_array=jnp.maximum(
+            jnp.minimum(
+                jnp.array(a_x.predict_proba(np.array(X_tr))),
+                1-clip_propensities),
+            clip_propensities)
     
     
 
