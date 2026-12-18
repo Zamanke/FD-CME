@@ -33,7 +33,7 @@ def _prop_paths(root, DGP, n, *, dim, u_scale, x_method, mx_method, a_x_rate, a_
         "a_mx":     (d / f"a_mx_cf__{mx_method}__fit{n_amx}.npy",mx_method,n_amx,"cf",True),
         "a_x_full": (d / f"a_x_full__{x_method}__fit{n_ax_full}.npy",x_method,n_ax_full, "full", False),
     }
-
+    
 def data_checksum(*arrays):
     """Fingerprint of the arrays a propensity model is fitted on (dtype and shape included)."""
     h = hashlib.sha1()
@@ -47,7 +47,7 @@ def _fit_version():
     #Hash of propensities.py and sklearn.
     src = Path(propensities.__file__).read_bytes()
     return hashlib.sha1(src + sklearn.__version__.encode()).hexdigest()[:16]
-
+    
 def _meta_path(path):
     return path.with_suffix(".json")
 
@@ -59,6 +59,30 @@ def _data_checksums(data):
     return {use_m: {s: data_checksum(*_model_inputs(A, M, X, use_m))
                     for s, (A, M, X) in data.items()}
             for use_m in (False, True)}
+
+def _load_existing(path, fit_version):
+    """Rows already cached in 'path' as {seed: (row, checksum)}.
+
+    Empty if the file is missing, unreadable, inconsistent with its metadata, or was
+    fitted by different code (fit_version), since none of its rows can then be reused.
+    """
+    if not (path.exists() and _meta_path(path).exists()):
+        return {}
+    try:
+        meta = json.loads(_meta_path(path).read_text())
+        arr = np.load(path)
+    except (OSError, ValueError):
+        return {}
+    if meta.get("fit_version") != fit_version or arr.shape[0] != len(meta["seeds"]):
+        return {}
+    return {int(s): (arr[i], meta["checksums"][str(s)]) for i, s in enumerate(meta["seeds"])}
+
+def _seeds_to_fit(existing, seeds, checksums, overwrite):
+    """Requested seeds that are missing from 'existing' or whose data has changed."""
+    if overwrite:
+        return list(seeds)
+    return [s for s in seeds if s not in existing or existing[s][1] != checksums[s]]
+
 
 def _is_cached(path, seeds, checksums, fit_version):
     """True if the file exists, was fitted by the current code, and covers every seed
@@ -107,9 +131,13 @@ def _fit_seed(A, M, X, n, jobs):
     return res
 
 def save_propensities(DGP, n, seeds, *, root="propensities", dim=1, u_scale=0.,
-                      x_method="logistic", mx_method="logistic",
+                      x_method="reggbm", mx_method="reggbm",
                       a_x_rate=1., a_mx_rate=1., overwrite=False, n_jobs=-1):
     """Make sure every propensity model is cached and current for `seeds`.
+
+    Only seeds that are missing or stale are fitted; they are merged into the existing
+    file, so seeds cached earlier but not requested now are kept. overwrite=True refits
+    the requested seeds (other cached seeds are still kept).
 
     Fits run in parallel over seeds (n_jobs worker processes, -1 = all cores), with
     sklearn's own parallelism off inside each fit. Data generation, checksums and
@@ -128,27 +156,39 @@ def save_propensities(DGP, n, seeds, *, root="propensities", dim=1, u_scale=0.,
     #{use_m: {seed: checksum}}
     checksums = _data_checksums(data)
 
-    todo = {k: v for k, v in paths.items()
-            if overwrite or not _is_cached(v[0], seeds, checksums[v[4]], fit_version)}
+    #key -> {seed: (row, checksum)} already on disk
+    existing = {k: _load_existing(v[0], fit_version) for k, v in paths.items()}
+
+    #key -> seeds that must be (re)fitted for that file
+    todo = {k: _seeds_to_fit(existing[k], seeds, checksums[v[4]], overwrite)
+            for k, v in paths.items()}
+    todo = {k: s for k, s in todo.items() if s}
     if not todo:
         return paths
 
-    jobs = {k: (method, n_fit, kind, use_m)
-            for k, (path, method, n_fit, kind, use_m) in todo.items()}
+    #seed -> {key: (method, n_fit, kind, use_m)}: only the models that seed needs
+    seed_jobs = {s: {k: paths[k][1:] for k in todo if s in todo[k]} for s in seeds}
+    seed_jobs = {s: j for s, j in seed_jobs.items() if j}
     results = Parallel(n_jobs=n_jobs)(
-        delayed(_fit_seed)(*data[s], n, jobs) for s in seeds)   # returned in seed order
+        delayed(_fit_seed)(*data[s], n, j) for s, j in seed_jobs.items())
+    fitted = dict(zip(seed_jobs, results))
 
     _prop_dir_name(root, DGP, n, dim, u_scale).mkdir(parents=True, exist_ok=True)
-    for key, (path, method, n_fit, kind, use_m) in todo.items():
-        meta = {"seeds": seeds,
-                "checksums": {str(s): checksums[use_m][s] for s in seeds},
+    for key, fit_seeds in todo.items():
+        path, method, n_fit, kind, use_m = paths[key]
+        rows = dict(existing[key])
+        for s in fit_seeds:
+            rows[s] = (fitted[s][key], checksums[use_m][s])
+        all_seeds = sorted(rows)
+        meta = {"seeds": all_seeds,
+                "checksums": {str(s): rows[s][1] for s in all_seeds},
                 "inputs": "A,X,M" if use_m else "A,X",
                 "fit_version": fit_version,
                 "DGP": DGP.__name__, "n": n, "dim": dim, "u_scale": u_scale,
                 "method": method, "n_fit": n_fit, "kind": kind}
-        _atomic_save(path, np.stack([r[key] for r in results]), meta)
+        _atomic_save(path, np.stack([rows[s][0] for s in all_seeds]), meta)
     return paths
-
+    
 def load_propensities(DGP, n:int, seeds:list, *, root="propensities", dim=1, u_scale=0.,
                       x_method="logistic", mx_method="logistic",
                       a_x_rate=1., a_mx_rate=1.):
@@ -169,7 +209,7 @@ def load_propensities(DGP, n:int, seeds:list, *, root="propensities", dim=1, u_s
         idx = np.array([pos[s] for s in seeds])
         out[key] = jnp.asarray(np.load(path, mmap_mode="r")[idx])   # reads only the requested rows
     return out
-
+    
 def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--DGP", type=str, help="Data Generating Process (binary or univariate)")
@@ -184,7 +224,7 @@ def parse_args():
     parser.add_argument("--n_jobs", type=int, default=8, help="number of jobs to run")
     parser.add_argument("--overwrite", type=bool, default=False, help="overwrite existing cached files")
     return parser.parse_args()
-
+    
 def main():
     args = parse_args()
     n_list = args.n_list
@@ -209,6 +249,7 @@ def main():
                                                    overwrite=args.overwrite, n_jobs=args.n_jobs)
                                 )
     return path_list
+
 
 if __name__ == "__main__":
     main()
