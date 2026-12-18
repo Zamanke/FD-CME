@@ -51,7 +51,7 @@ class table_propensity:
             output_table[indices]=probs
         return output_table
 
-def estimate_propensity(A:Array, X:Array, method:str='logistic'):
+def estimate_propensity(A:Array, X:Array, method:str='logistic', jobs:int=8):
     #return a callable function f such that f(a,x)=p(A=a|X=x)
     n_features = X.shape[1]
     n_steps=100
@@ -66,7 +66,8 @@ def estimate_propensity(A:Array, X:Array, method:str='logistic'):
             l1_ratios=(0,),
             scoring='neg_log_loss',
             use_legacy_attributes=False,
-            max_iter=n_steps
+            max_iter=n_steps,
+            n_jobs=jobs
         )
 
     elif method=='forest':
@@ -74,10 +75,11 @@ def estimate_propensity(A:Array, X:Array, method:str='logistic'):
             RandomForestClassifier(
                 n_estimators=1000,
                 criterion='log_loss',
-                n_jobs=8
+                random_state=0
             ),
             param_grid={"max_depth": [1,3,5,10]},
-            scoring='neg_log_loss'
+            scoring='neg_log_loss',
+            n_jobs=jobs
         )
 
     elif method=='histgbm':
@@ -88,11 +90,12 @@ def estimate_propensity(A:Array, X:Array, method:str='logistic'):
                 min_samples_leaf=1,
                 scoring='neg_log_loss',
                 validation_fraction=0.2,
-                early_stopping=True
+                early_stopping=True,
+                random_state=0
             ),
             param_grid={"max_depth": [3,5,10],"learning_rate": [0.01,0.1,0.5]},
             scoring='neg_log_loss',
-            n_jobs=8
+            n_jobs=jobs
         )
 
     elif method=='reggbm':
@@ -102,11 +105,12 @@ def estimate_propensity(A:Array, X:Array, method:str='logistic'):
                 max_leaf_nodes=None,
                 min_samples_leaf=1,
                 validation_fraction=0.2,
-                n_iter_no_change=10
+                n_iter_no_change=10,
+                random_state=0
             ),
             param_grid={"max_depth": [3,5,10],"learning_rate": [0.01,0.1,0.5]},
             scoring='neg_log_loss',
-            n_jobs=8
+            n_jobs=jobs
         )
         
     f.fit(X,np.ravel(A))
