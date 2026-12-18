@@ -365,7 +365,7 @@ def MMD(X:Array,
     third_term = K_te_te.mean()
     return first_term - second_term + third_term
     
-def MMD_plugin(Y_tr:Array,
+def MMD_pi(Y_tr:Array,
                Y_truth:Array,
                plugin_estimate:Array):
     
@@ -380,7 +380,7 @@ def MMD_plugin(Y_tr:Array,
     third_term = (K_te_te).mean()
     return first_term - second_term + third_term
     
-def MMD_dr(Y_te:Array,
+def MMD_os(Y_te:Array,
            Y_tr:Array,
            Y_truth:Array,
            EIF_estimate:Array,
@@ -429,7 +429,7 @@ def MoG_MMD(X,means,variances,probs,bandwidth=1):
     third = third_term(means,variances,probs,bandwidth**2)
     return first_term - second_term + third
 
-def MoG_MMD_plugin(Y,plugin_estimate,means,variances,probs,bandwidth=1):
+def MoG_MMD_pi(Y,plugin_estimate,means,variances,probs,bandwidth=1):
     #MMD based on plugin mean embedding for distribution P and sample from distribution Q
 
     if bandwidth is None:
@@ -447,7 +447,7 @@ def MoG_MMD_plugin(Y,plugin_estimate,means,variances,probs,bandwidth=1):
     
     return first_term - second_term + third
 
-def MoG_MMD_dr(Y_tr,Y_te,dr,EIF_estimate,means,variances,probs,bandwidth=1):
+def MoG_MMD_os(Y_tr,Y_te,dr,EIF_estimate,means,variances,probs,bandwidth=1):
 
     if bandwidth is None:
         bandwidth=ard_median_heuristic(jnp.concatenate((Y_tr,Y_te)))
