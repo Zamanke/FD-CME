@@ -1,14 +1,13 @@
 import jax
 import jax.numpy as jnp
 import numpy as np
-import matplotlib.pyplot as plt
-import seaborn as sns
 
 from DGPs import DGP_univariate, DGP_high_dim_X, DGP_high_dim_M, DGP_high_dim_MX, DGP_high_dim_Y, DGP_binary
 
 from utils import Array,Scalar
 from KRR_utils import learn_hyperparams
-from embeddings import compute_EIF_a0, compute_plugin_a0, MMD, MMD_plugin, MMD_dr, MoG_MMD, MoG_MMD_plugin, MoG_MMD_dr, KTE
+from embeddings import compute_EIF_a0, compute_plugin_a0, MMD, MMD_pi, MMD_os, MoG_MMD, MoG_MMD_pi, MoG_MMD_os, KTE
+
 
 def analytic_DGP_quantities(DGP_name, u_scale):
     if DGP_name == 'DGP_binary':
@@ -93,11 +92,11 @@ def run_convergence_experiment(DGP,
                                params=params,tabular_m=m, tabular_y=y,y_rate=y_rate,m_rate=m_rate,
                             min_n=min_n,a_x_rate=a_x_rate,clip_propensities=clip_propensities)
         if analytic:
-            div_dr = jnp.sqrt(MoG_MMD_dr(Y_tr,Y_te,dr,EIF,means,variances,probs))
-            div_pi = jnp.sqrt(MoG_MMD_plugin(Y,plugin,means,variances,probs))
+            div_dr = jnp.sqrt(MoG_MMD_os(Y_tr,Y_te,dr,EIF,means,variances,probs))
+            div_pi = jnp.sqrt(MoG_MMD_pi(Y,plugin,means,variances,probs))
         else:
-            div_dr = jnp.sqrt(MMD_dr(Y_te,Y_tr,Y_truth,EIF,dr))
-            div_pi = jnp.sqrt(MMD_plugin(Y,Y_truth,plugin))
+            div_dr = jnp.sqrt(MMD_os(Y_te,Y_tr,Y_truth,EIF,dr))
+            div_pi = jnp.sqrt(MMD_pi(Y,Y_truth,plugin))
 
     else:
         dr_1,EIF_1 = compute_EIF_a0(A_tr,M_tr,X_tr,Y_tr,A_te,M_te,X_te,Y_te,
@@ -114,11 +113,11 @@ def run_convergence_experiment(DGP,
                                params=params,tabular_m=m, tabular_y=y,y_rate=y_rate,m_rate=m_rate,
                             min_n=min_n,a_x_rate=a_x_rate,clip_propensities=clip_propensities)
         if analytic:
-            div_dr = jnp.sqrt(MoG_MMD_dr(Y_tr,Y_te,0.5*(dr_1+EIF_2),0.5*(dr_2+EIF_1),means,variances,probs))
-            div_pi = jnp.sqrt(MoG_MMD_plugin(Y,plugin,means,variances,probs))
+            div_dr = jnp.sqrt(MoG_MMD_os(Y_tr,Y_te,0.5*(dr_1+EIF_2),0.5*(dr_2+EIF_1),means,variances,probs))
+            div_pi = jnp.sqrt(MoG_MMD_pi(Y,plugin,means,variances,probs))
         else:
-            div_dr = jnp.sqrt(MMD_dr(Y_te,Y_tr,Y_truth,0.5*(EIF_1+dr_2),0.5*(dr_1+EIF_2)))
-            div_pi = jnp.sqrt(MMD_plugin(Y,Y_truth,plugin))
+            div_dr = jnp.sqrt(MMD_os(Y_te,Y_tr,Y_truth,0.5*(EIF_1+dr_2),0.5*(dr_1+EIF_2)))
+            div_pi = jnp.sqrt(MMD_pi(Y,Y_truth,plugin))
 
     if return_dict:
         result_dict={'dr':div_dr,
