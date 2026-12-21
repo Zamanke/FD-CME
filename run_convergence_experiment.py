@@ -191,7 +191,7 @@ def main():
                           x_method=args.x_method, mx_method=args.mx_method,
                           y_rate=lam, m_rate=lam, min_n=n_list[0],
                           analytic=True, n_jobs=args.n_jobs)
-                rows.append(res)
+                rows.extend(res)
                 
     elif exp == 2:
         if len(args.KRR_rates) != len(args.prop_rates):
@@ -205,7 +205,7 @@ def main():
                           x_method=args.x_method, mx_method=args.mx_method,
                           y_rate=args.KRR_rates[j], a_x_rate=args.prop_rates[j], min_n=n_list[0],
                           analytic=True, n_jobs=args.n_jobs)
-                rows.append(res)
+                rows.extend(res)
 
     elif exp == 3:
         for u in u_scale_list:
@@ -216,7 +216,7 @@ def main():
                           x_method=args.x_method, mx_method=args.mx_method,
                           a_x_rate=lam, a_mx_rate=lam, min_n=n_list[0],
                           analytic=True, n_jobs=args.n_jobs)
-                rows.append(res)
+                rows.extend(res)
         
     elif exp == 4:
         if len(args.KRR_rates) != len(args.prop_rates):
