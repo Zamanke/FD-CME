@@ -40,8 +40,8 @@ def iso_median_heuristic(X:Array) -> Scalar:
 
 def med_from_array(D2:Array) -> Scalar:
     """helper function"""
-    mask=jnp.tril(jnp.ones_like(D2,dtype=jnp.bool),k=-1)
-    median = jnp.median(D2[mask])
+    mask = jnp.tril(jnp.ones(D2.shape, dtype=bool), k=-1)
+    median = jnp.nanmedian(jnp.where(mask, D2, jnp.nan))
     return jnp.sqrt(median/2.)
 
 def gaussian_gram(X:Array,Y:Array,sigma:Array) -> Array:

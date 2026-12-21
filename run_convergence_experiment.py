@@ -124,7 +124,6 @@ def run_convergence_sweep(DGP, n_list, seeds, *, params, dim=1, treatment=1, u_s
                          "y_rate": y_rate, "m_rate": m_rate, "min_n": min_n,
                          "a_x_rate": a_x_rate, "a_mx_rate": a_mx_rate,
                          "analytic": analytic, "device": platform, "crossfit": crossfit,
-                         "means": means.to_list(), "variances": variances.to_list(), "probs": probs.to_list(),
                          "clip_propensities": clip_propensities})
     return rows
 

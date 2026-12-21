@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 
 import jax.numpy as jnp
+import jax
 import numpy as np
 import sklearn
 
@@ -178,7 +179,7 @@ def save_propensities(DGP, n, seeds, *, root="propensities", dim=1, u_scale=0.,
     return paths
     
 def load_propensities(DGP, n:int, seeds:list, *, root="propensities", dim=1, u_scale=0.,
-                      x_method="logistic", mx_method="logistic",
+                      x_method="reggbm", mx_method="reggbm",
                       a_x_rate=1., a_mx_rate=1.):
     """Load cached propensities as JAX arrays, rows ordered as `seeds`.
     For S=len(seeds), returns {'a_x': (S, 2, n, 2), 'a_mx': (S, 2, n, 2), 'a_x_full': (S, 2n, 2)}.
