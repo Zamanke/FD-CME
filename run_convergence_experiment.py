@@ -92,7 +92,7 @@ def run_convergence_sweep(DGP, n_list, seeds, *, params, dim=1, treatment=1, u_s
                     a_x_rate=a_x_rate, a_mx_rate=a_mx_rate)
     rows = []
     for n in n_list:
-        #save_propensities(DGP, n, seeds, root=cache_root, n_jobs=n_jobs, **cache_kw)
+        save_propensities(DGP, n, seeds, root=cache_root, n_jobs=n_jobs, **cache_kw)
         props = load_propensities(DGP, n, seeds, root=cache_root, **cache_kw)
 
         data = [DGP(2 * n, seed=s, dim=dim, u_scale=u_scale) for s in seeds]   # same draws as the cache
@@ -132,7 +132,7 @@ def _dir_name(root,DGP,dim):
 
 def _save(path, df, meta):
     tmp = path.with_suffix(".tmp.pkl")
-    pd.save(tmp, df)
+    df.to_pickle(tmp)
     os.replace(tmp, path)
     tmp_meta = path.with_suffix(".tmp.json")
     tmp_meta.write_text(json.dumps(meta, indent=1))
@@ -141,7 +141,7 @@ def _save(path, df, meta):
 def _meta_path(path):
     return path.with_suffix(".json")
 
-def _path(root, DGP, *, exp, kw):
+def _path(root, DGP, *, dim, exp, kw):
     d = _dir_name(root, DGP, dim)
     return d / f"e{exp}_{kw}.pkl"
 
@@ -154,15 +154,12 @@ def parse_args():
     parser.add_argument("--u_scales", type=float, nargs="+", default=[0.], help="u_scales of DGP to run")
     parser.add_argument("--x_method", type=str, default='reggbm', help="propensity estimation method for p(a|x)")
     parser.add_argument("--mx_method", type=str, default='reggbm', help="propensity estimation method for p(a|m,x)")
-    parser.add_argument("--a_x_rate", type=float, nargs="+", default=[1], help="use n^(a_x_rate) data points to fit p(a|x)")
-    parser.add_argument("--a_mx_rate", type=float, nargs="+", default=[1], help="use n^(a_mx_rate) data points to fit p(a|m,x)")
-    parser.add_argument("--y_rate", type=float, nargs="+", default=[1], 
-                        help="decay the kernel ridge regression regulariser as n^(-y_rate)")
-    parser.add_argument("--m_rate", type=float, nargs="+", default=[1], 
-                        help="decay the kernel ridge regression regulariser as n^(-m_rate)")
+    parser.add_argument("--prop_rates", type=float, nargs="+", default=[1], help="use n^(prop_rate) data points to fit propensities")
+    parser.add_argument("--KRR_rates", type=float, nargs="+", default=[1], 
+                        help="decay the kernel ridge regression regulariser as n^(-KRR_rate)")
     parser.add_argument("--exp", type=int, 
                         help="experiment to run for each u_scale: 1 for y_rate and m_rate, 2 for y_rate and a_x_rate, 3 for a_mx_rate and a_x_rate, and 4 for a_mx_rate, a_x_rate, and m_rate")
-    parser.add_argument("--kw", type=str, help="filename keyword")
+    parser.add_argument("--kw", type=str, default="test", help="filename keyword")
     parser.add_argument("--n_jobs", type=int, default=8, help="number of jobs to run")
     return parser.parse_args()
 
@@ -181,27 +178,71 @@ def main():
     else:
         raise InvalidDGP("DGP must be 'univariate' or 'binary'")
 
-
     rows=[]
     exp = args.exp
     if exp == 1:
         for u in u_scale_list:
             A,M,X,Y=DGP(3000, seed=1002, dim=dim,gt=False,u_scale=u)
             params=learn_hyperparams(A,M,X,Y,subsample=False,verbose=False,separate_cme_lengthscales=True)
-            
-            
-        
+            for lam in args.KRR_rates:
+                res = run_convergence_sweep(DGP, n_list, seeds, *, params, dim=dim, u_scale=u,
+                          x_method=args.x_method, mx_method=args.mx_method,
+                          y_rate=lam, m_rate=lam, min_n=n_list[0],
+                          analytic=True, n_jobs=args.n_jobs)
+                rows.append(res)
+                
     elif exp == 2:
-        
+        if len(args.KRR_rates) != len(args.prop_rates):
+            raise Exception("Experiment 2 requires KRR_rates and prop_rates to have the same length")
+        for u in u_scale_list:
+            A,M,X,Y=DGP(3000, seed=1002, dim=dim,gt=False,u_scale=u)
+            params=learn_hyperparams(A,M,X,Y,subsample=False,verbose=False,separate_cme_lengthscales=True)
+            for j in range(len(args.KRR_rates)):
+                
+                res = run_convergence_sweep(DGP, n_list, seeds, *, params, dim=dim, u_scale=u,
+                          x_method=args.x_method, mx_method=args.mx_method,
+                          y_rate=args.KRR_rates[j], a_x_rate=args.prop_rates[j], min_n=n_list[0],
+                          analytic=True, n_jobs=args.n_jobs)
+                rows.append(res)
+
     elif exp == 3:
+        for u in u_scale_list:
+            A,M,X,Y=DGP(3000, seed=1002, dim=dim,gt=False,u_scale=u)
+            params=learn_hyperparams(A,M,X,Y,subsample=False,verbose=False,separate_cme_lengthscales=True)
+            for lam in args.prop_rates:
+                res = run_convergence_sweep(DGP, n_list, seeds, *, params, dim=dim, u_scale=u,
+                          x_method=args.x_method, mx_method=args.mx_method,
+                          a_x_rate=lam, a_mx_rate=lam, min_n=n_list[0],
+                          analytic=True, n_jobs=args.n_jobs)
+                rows.append(res)
         
     elif exp == 4:
-        
+        if len(args.KRR_rates) != len(args.prop_rates):
+            raise Exception("Experiment 4 requires KRR_rates and prop_rates to have the same length")
+        for u in u_scale_list:
+            A,M,X,Y=DGP(3000, seed=1002, dim=dim,gt=False,u_scale=u)
+            params=learn_hyperparams(A,M,X,Y,subsample=False,verbose=False,separate_cme_lengthscales=True)
+            for j in range(len(args.KRR_rates)):
+                
+                res = run_convergence_sweep(DGP, n_list, seeds, *, params, dim=dim, u_scale=u,
+                          x_method=args.x_method, mx_method=args.mx_method,
+                          m_rate=args.KRR_rates[j], a_x_rate=args.prop_rates[j], a_mx_rate=args.prop_rates[j], min_n=n_list[0],
+                          analytic=True, n_jobs=args.n_jobs)
+                rows.append(res)
     else:
         raise InvalidExperiment("Experiments must be a number between 1 and 4")
         
     meta = {"seeds": seeds, "n_vals": n_list,
                 "DGP": DGP.__name__, "dim": dim, "u_scales": u_scale_list,
                 "x_method": args.x_method, "mx_method":args.mx_method, "kind": args.exp}
+
+    root="results"
+    path=_path(root, DGP, dim=dim, exp=exp, kw=args.kw)
+    df = pd.DataFrame(rows)
+    _save(path, df, meta)
+
+if __name__=="__main__":
+    main()
+    
 
     
