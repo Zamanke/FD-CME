@@ -69,13 +69,16 @@ def _single_loop(data, *, n, a0, kA, kM, kX, kA_m, kX_m, lambda_os, lambda_pi, c
 
 def run_convergence_sweep(DGP, n_list, seeds, *, params, dim=1, treatment=1, u_scale=0.,
                           x_method="reggbm", mx_method="reggbm",
-                          y_rate=1, m_rate=1, min_n=250, a_x_rate=1, a_mx_rate=1,
+                          y_rate=1, m_rate=1, min_n=None, a_x_rate=1, a_mx_rate=1,
                           analytic=False, true_data=None, crossfit=True,
                           clip_propensities=1e-5, batch_size=None,
                           cache_root="propensities", n_jobs=-1):
 
     if analytic and DGP.__name__ not in ("DGP_binary", "DGP_univariate"):
         raise Exception("Analytic ground truth only works for binary or univariate DGP.")
+
+    if min_n is None:
+        min_n = min(n_list)
 
     seeds = [int(s) for s in seeds]
     lambda_m, lambda_y, sigma_A, sigma_M, sigma_X, sigma_A_m, sigma_X_m = params
@@ -168,7 +171,7 @@ def parse_args():
 def main():
     jax.config.update('jax_enable_x64', True)
     args = parse_args()
-    n_list = args.n_list
+    n_list = sorted(args.n_list)
     seeds = range(args.n_seeds)
     dim = args.dim
     u_scale_list = args.u_scales
