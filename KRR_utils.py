@@ -141,17 +141,19 @@ def select_lambda_cv(Z: Array, K_out: Array, sigma: Array,
 
 
 def fit_krr_cv(Z: Array, K_out: Array, sigma0: Array,
-               nfolds:int = 5, rng_key:Array = None,
-               grid:Array = jnp.logspace(-6, 2, 51), maxiter:int = 200,
-               tune_sigma:bool = True, clip:int=100, verbose:bool = False):
+               nfolds: int = 5, rng_key: Array = None,
+               grid: Array = jnp.logspace(-6, 2, 51), maxiter: int = 200,
+               tune_sigma: bool = True, clip: int = 100, verbose: bool = False):
     """Tune (lambda, ARD lengthscales on Z) for KRR into the RKHS of K_out by
     K-fold CV risk.
     1. lambda by exact grid search at the median-heuristic lengthscales;
-    2. joint BFGS on (log lambda, log sigma), box-clipped to
-       [grid_min, grid_max] x [sigma0/100, 100*sigma0];
-    3. safeguard: lambda re-searched on the grid at the final lengthscales,
+    2. joint BFGS on (log lambda, log sigma), reparametrised through a sigmoid
+       so the iterate can never leave the box
+       [grid_min, grid_max] x [sigma0/clip, clip*sigma0];
+    3. the BFGS result is kept only if it beats the starting point in CV loss;
+    4. safeguard: lambda re-searched on the grid at the final lengthscales,
        keeping whichever of the BFGS / grid lambda has lower CV loss.
-    The clip guards against flat directions of the CV loss (sigma -> inf makes a
+    The box guards against flat directions of the CV loss (sigma -> inf makes a
     column irrelevant, sigma -> 0 or lambda -> 0 make the solve ill-conditioned);
     the bounds are a numerical safeguard, not a modelling choice.
     The same folds are used throughout."""
@@ -164,14 +166,28 @@ def fit_krr_cv(Z: Array, K_out: Array, sigma0: Array,
     lo = jnp.concatenate([jnp.log(grid[:1]), jnp.log(sigma0) - jnp.log(clip)])
     hi = jnp.concatenate([jnp.log(grid[-1:]), jnp.log(sigma0) + jnp.log(clip)])
 
-    def obj(theta):
-        theta = jnp.clip(theta, lo, hi)
+    # smooth bijection R^d -> (lo, hi): unlike clipping, it has no flat region,
+    # so the gradient never vanishes and the result is always inside the box
+    def to_theta(u):
+        return lo + (hi - lo) * jax.nn.sigmoid(u)
+
+    def from_theta(theta):
+        p = jnp.clip((theta - lo) / (hi - lo), 1e-6, 1. - 1e-6)
+        return jnp.log(p) - jnp.log1p(-p)
+
+    def obj(u):
+        theta = to_theta(u)
         return cv_loss(Z, K_out, jnp.exp(theta[0]), jnp.exp(theta[1:]), tr_idx, va_idx)
 
-    res = minimize(obj, theta0, method='BFGS', options={'maxiter': maxiter})
-    theta = jnp.where(jnp.all(jnp.isfinite(res.x)), jnp.clip(res.x, lo, hi), theta0)
+    u0 = from_theta(theta0)
+    res = minimize(obj, u0, method='BFGS', options={'maxiter': maxiter})
+    u = jnp.where(jnp.all(jnp.isfinite(res.x)), res.x, u0)
+    loss_u, loss_u0 = obj(u), obj(u0)
+    # never return something worse than the starting point
+    # (a NaN loss_u compares False, so it falls back to theta0 too)
+    theta = jnp.where(loss_u < loss_u0, to_theta(u), theta0)
     sigma = jnp.exp(theta[1:])
-    
+
     lam_bfgs = jnp.exp(theta[:1])
     loss_bfgs = cv_loss(Z, K_out, lam_bfgs[0], sigma, tr_idx, va_idx)
     lam_grid, loss_grid = select_lambda_cv(Z, K_out, sigma, tr_idx, va_idx, grid)
@@ -180,7 +196,8 @@ def fit_krr_cv(Z: Array, K_out: Array, sigma0: Array,
                              lambda: (lam_bfgs, loss_bfgs))
     if verbose:
         print(f'{nfolds}-fold CV: init {float(loss0):.4g} -> final {float(loss):.4g}, '
-              f'lambda={float(lam[0]):.3g}')
+              f'lambda={float(lam[0]):.3g}, BFGS status={int(res.status)}, '
+              f'iterations={int(res.nit)}')
     return lam, sigma, loss
 
 
