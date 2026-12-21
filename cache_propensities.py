@@ -83,18 +83,6 @@ def _seeds_to_fit(existing, seeds, checksums, overwrite):
         return list(seeds)
     return [s for s in seeds if s not in existing or existing[s][1] != checksums[s]]
 
-
-def _is_cached(path, seeds, checksums, fit_version):
-    """True if the file exists, was fitted by the current code, and covers every seed
-    with data identical to what the DGP produces now."""
-    if not (path.exists() and _meta_path(path).exists()):
-        return False
-    meta = json.loads(_meta_path(path).read_text())
-    if meta.get("fit_version") != fit_version:
-        return False
-    stored = meta["checksums"]                      # {str(seed): checksum}
-    return all(stored.get(str(s)) == checksums[s] for s in seeds)
-
 def _atomic_save(path, arr, meta):
     tmp = path.with_suffix(".tmp.npy")
     np.save(tmp, arr)
@@ -222,10 +210,12 @@ def parse_args():
     parser.add_argument("--a_x_rate", type=float, default=1, help="use n^(a_x_rate) data points to fit p(a|x)")
     parser.add_argument("--a_mx_rate", type=float, default=1, help="use n^(a_mx_rate) data points to fit p(a|m,x)")
     parser.add_argument("--n_jobs", type=int, default=8, help="number of jobs to run")
-    parser.add_argument("--overwrite", type=bool, default=False, help="overwrite existing cached files")
+    parser.add_argument("--overwrite", action="store_true",
+                    help="refit and overwrite cached propensities for the requested seeds")
     return parser.parse_args()
     
 def main():
+    jax.config.update('jax_enable_x64', True)
     args = parse_args()
     n_list = args.n_list
     seeds = range(args.n_seeds)
@@ -236,7 +226,7 @@ def main():
     elif args.DGP == 'binary':
         DGP=DGP_binary
     else:
-        raise InvalidDGP("DGP must be 'univariate' or 'binary'")
+        raise ValueError("DGP must be 'univariate' or 'binary'")
 
     path_list=[]
     for n in n_list:

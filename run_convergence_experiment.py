@@ -6,12 +6,14 @@ from DGPs import DGP_univariate, DGP_high_dim_X, DGP_high_dim_M, DGP_high_dim_MX
 from utils import Array,Scalar
 from KRR_utils import learn_hyperparams
 from embeddings import MMD, MMD_pi, MMD_os, MoG_MMD, MoG_MMD_pi, MoG_MMD_os, one_step_weights_KRR, plugin_weights_KRR
-from cache_propensities import load_propensities
+from cache_propensities import load_propensities, save_propensities
 import pandas as pd
 import json
 import os
 from pathlib import Path
 import argparse
+from kernels import gaussian_kernel
+from functools import partial
 
 def analytic_DGP_quantities(DGP_name, u_scale):
     if DGP_name == 'DGP_binary':
@@ -54,7 +56,7 @@ def _single_loop(data, *, n, a0, kA, kM, kX, kA_m, kX_m, lambda_os, lambda_pi, c
     else:
         w_te, w_tr = dr_1, EIF_1
 
-    plugin = plugin_weights_KRR(A, M, X, _clip(data["p_full"], clip), kA=kA, kM=kM, kX=kX,
+    plugin = plugin_weights_KRR(A, M, X, _clip(data["p_full"], clip), kA=kA, kM=kM, kX=kX, kA_m=kA_m, kX_m=kX_m,
                             lambda_m=lambda_pi[0], lambda_y=lambda_pi[1], a0=a0)
 
     if analytic:
@@ -122,7 +124,7 @@ def run_convergence_sweep(DGP, n_list, seeds, *, params, dim=1, treatment=1, u_s
                          "y_rate": y_rate, "m_rate": m_rate, "min_n": min_n,
                          "a_x_rate": a_x_rate, "a_mx_rate": a_mx_rate,
                          "analytic": analytic, "device": platform, "crossfit": crossfit,
-                         "means": means, "variances": variances, "probs": probs,
+                         "means": means.to_list(), "variances": variances.to_list(), "probs": probs.to_list(),
                          "clip_propensities": clip_propensities})
     return rows
 
@@ -131,6 +133,7 @@ def _dir_name(root,DGP,dim):
     return Path(root) / f"{DGP.__name__}_d{dim}"
 
 def _save(path, df, meta):
+    path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp.pkl")
     df.to_pickle(tmp)
     os.replace(tmp, path)
@@ -176,7 +179,7 @@ def main():
     elif args.DGP == 'binary':
         DGP=DGP_binary
     else:
-        raise InvalidDGP("DGP must be 'univariate' or 'binary'")
+        raise ValueError("DGP must be 'univariate' or 'binary'")
 
     rows=[]
     exp = args.exp
@@ -185,7 +188,7 @@ def main():
             A,M,X,Y=DGP(3000, seed=1002, dim=dim,gt=False,u_scale=u)
             params=learn_hyperparams(A,M,X,Y,subsample=False,verbose=False,separate_cme_lengthscales=True)
             for lam in args.KRR_rates:
-                res = run_convergence_sweep(DGP, n_list, seeds, *, params, dim=dim, u_scale=u,
+                res = run_convergence_sweep(DGP, n_list, seeds, params=params, dim=dim, u_scale=u,
                           x_method=args.x_method, mx_method=args.mx_method,
                           y_rate=lam, m_rate=lam, min_n=n_list[0],
                           analytic=True, n_jobs=args.n_jobs)
@@ -199,7 +202,7 @@ def main():
             params=learn_hyperparams(A,M,X,Y,subsample=False,verbose=False,separate_cme_lengthscales=True)
             for j in range(len(args.KRR_rates)):
                 
-                res = run_convergence_sweep(DGP, n_list, seeds, *, params, dim=dim, u_scale=u,
+                res = run_convergence_sweep(DGP, n_list, seeds, params=params, dim=dim, u_scale=u,
                           x_method=args.x_method, mx_method=args.mx_method,
                           y_rate=args.KRR_rates[j], a_x_rate=args.prop_rates[j], min_n=n_list[0],
                           analytic=True, n_jobs=args.n_jobs)
@@ -210,7 +213,7 @@ def main():
             A,M,X,Y=DGP(3000, seed=1002, dim=dim,gt=False,u_scale=u)
             params=learn_hyperparams(A,M,X,Y,subsample=False,verbose=False,separate_cme_lengthscales=True)
             for lam in args.prop_rates:
-                res = run_convergence_sweep(DGP, n_list, seeds, *, params, dim=dim, u_scale=u,
+                res = run_convergence_sweep(DGP, n_list, seeds, params=params, dim=dim, u_scale=u,
                           x_method=args.x_method, mx_method=args.mx_method,
                           a_x_rate=lam, a_mx_rate=lam, min_n=n_list[0],
                           analytic=True, n_jobs=args.n_jobs)
@@ -224,15 +227,15 @@ def main():
             params=learn_hyperparams(A,M,X,Y,subsample=False,verbose=False,separate_cme_lengthscales=True)
             for j in range(len(args.KRR_rates)):
                 
-                res = run_convergence_sweep(DGP, n_list, seeds, *, params, dim=dim, u_scale=u,
+                res = run_convergence_sweep(DGP, n_list, seeds, params=params, dim=dim, u_scale=u,
                           x_method=args.x_method, mx_method=args.mx_method,
                           m_rate=args.KRR_rates[j], a_x_rate=args.prop_rates[j], a_mx_rate=args.prop_rates[j], min_n=n_list[0],
                           analytic=True, n_jobs=args.n_jobs)
-                rows.append(res)
+                rows.extend(res)
     else:
-        raise InvalidExperiment("Experiments must be a number between 1 and 4")
+        raise ValueError("Experiments must be a number between 1 and 4")
         
-    meta = {"seeds": seeds, "n_vals": n_list,
+    meta = {"seeds": list(seeds), "n_vals": n_list,
                 "DGP": DGP.__name__, "dim": dim, "u_scales": u_scale_list,
                 "x_method": args.x_method, "mx_method":args.mx_method, "kind": args.exp}
 
