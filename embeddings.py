@@ -351,6 +351,88 @@ def compute_plugin_a0(A_tr:Array,
         
     return plugin.reshape(-1,1)
 
+def one_step_weights_KRR(A_tr, M_tr, X_tr, A_te, M_te, X_te, p_a_x_array, p_a_mx_array, *,
+                     kA, kM, kX, lambda_m, lambda_y, a0):
+    """One-step (DR) weights for one crossfit direction: KRR and propensity models are fitted on tr and evaluated on te.
+
+    p_a_x_array : (n_te, 2) P(A=0|x), P(A=1|x) at X_te (already clipped)
+    p_a_mx_array : (n_te, 2) P(A=0|m,x), P(A=1|m,x) at (X_te, M_te) (already clipped)
+    returns : density ratio weights on te (n_te, 1), regression weights on tr (n_tr, 1)
+    """
+    n_tr, d_a = A_tr.shape 
+    n_te = A_te.shape[0]
+
+    K_AA = kA.make_distance_matrix(A_tr, A_tr)
+    K_MM = kM.make_distance_matrix(M_tr, M_tr)
+    K_XX = kX.make_distance_matrix(X_tr, X_tr)
+    K_Aa = kA.make_distance_matrix(A_tr, A_te)
+    K_Mm = kM.make_distance_matrix(M_tr, M_te)
+    K_Xx = kX.make_distance_matrix(X_tr, X_te)
+
+    #all arrays are (n_tr,1)
+    K_A1 = kA.make_distance_matrix(A_tr, jnp.ones((1, d_a)))
+    K_A0 = kA.make_distance_matrix(A_tr, jnp.zeros((1, d_a)))
+    K_Aa0 = kA.make_distance_matrix(A_tr, a0 * jnp.ones((1, d_a)))
+
+    # density ratios and inverse propensities (one_step_ratios)
+    #all arrays are (n_te,)
+    a = A_te.ravel()
+    p_a0_x = a0 * p_a_x_array[:, 1] + (1 - a0) * p_a_x_array[:, 0]
+    p_a_x = a * p_a_x_array[:, 1] + (1 - a) * p_a_x_array[:, 0]
+    p_a0_mx = a0 * p_a_mx_array[:, 1] + (1 - a0) * p_a_mx_array[:, 0]
+    p_a_mx = a * p_a_mx_array[:, 1] + (1 - a) * p_a_mx_array[:, 0]
+    dr_array = (p_a0_mx / p_a_mx) * (p_a_x / p_a0_x)
+    reciprocal = (a == a0) / p_a0_x
+    
+    # (n_tr,n_te)
+    K_Api = jnp.outer(K_A1, p_a_x_array[:, 1]) + jnp.outer(K_A0, p_a_x_array[:, 0])
+
+
+    K_AA_XX = K_AA * K_XX
+    K_AA_MM_XX = K_AA_XX * K_MM
+    mu_m_a0x = K_MM @ jnp.linalg.solve(K_AA_XX + lambda_m * jnp.eye(n_tr), K_Aa0 * K_Xx)
+    K_Mm_Xx = K_Xx * K_Mm
+
+    #weights for p(m|a0,x)/p(m|a,x) * E[phi(Y)|M=m,A=a,X=x]
+    first = (dr_array[None, :] * K_Aa * K_Mm_Xx).mean(axis=1)
+
+    #weights for I[a=a0]/p(a0|x) * ( \int E[phi(Y)|M=m,A=a,X=x] p(da|x) - \iint E[phi(Y)|M=m,A=a,X=x] p(dm|a0,x) p(da|x) )
+    second = (reciprocal[None, :] * (K_Api * K_Mm_Xx - K_Api * mu_m_a0x * K_Xx)).mean(axis=1)
+
+    #weights for \int E[phi(Y)|M=m,A=a,X=x] p(dm|a0,x)
+    third = (K_Aa * mu_m_a0x * K_Xx).mean(axis=1)
+
+    rhs=(second + third - first)[:, None]
+    regression = jnp.linalg.solve(K_AA_MM_XX + lambda_y * jnp.eye(n_tr), rhs)
+    return (dr_array / n_te)[:, None], regression
+
+
+def plugin_weights_KRR(A, M, X, p_a_x_array, *, kA, kM, kX, lambda_m, lambda_y, a0):
+    """Plug-in weights on all points (plugin_KRR).
+
+    p_a_x_array : (n, 2) P(A=0|x), P(A=1|x) at X (already clipped)
+    returns     : (n, 1)
+    """
+    n, d_a = A.shape
+    
+    K_AA = kA.make_distance_matrix(A, A)
+    K_MM = kM.make_distance_matrix(M, M)
+    K_XX = kX.make_distance_matrix(X, X)
+    
+    K_A1 = kA.make_distance_matrix(A, jnp.ones((1, d_a)))
+    K_A0 = kA.make_distance_matrix(A, jnp.zeros((1, d_a)))
+    K_Aa0 = kA.make_distance_matrix(A, a0 * jnp.ones((1, d_a)))
+    K_Api = jnp.outer(K_A1, p_a_x_array[:, 1]) + jnp.outer(K_A0, p_a_x_array[:, 0])
+
+    K_AA_XX = K_AA * K_XX
+    K_AA_MM_XX = K_AA_XX * K_MM
+    mu_m_a0x = K_MM @ jnp.linalg.solve(K_AA_XX + lambda_m * jnp.eye(n), K_Aa0 * K_XX)
+
+    #weights for \iiint E[phi(Y)|M=m,A=a,X=x] p(dm|a0,x) p(da|x) p(dx)
+    rhs = (K_Api * mu_m_a0x * K_XX).mean(axis=1)[:, None]
+    return jnp.linalg.solve(K_AA_MM_XX + lambda_y * jnp.eye(n), rhs)
+
+
 def MMD(X:Array,
         Y:Array):
     

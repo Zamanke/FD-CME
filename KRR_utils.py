@@ -7,6 +7,7 @@ import numpy as np
 import abc
 from kernels import gaussian_kernel,_l2_norm_squared
 from utils import Array, Scalar, base_kernel
+from jax.scipy.optimize import minimize
 
 def _l2_norm_squared(x: Array) -> Array:
     #helper function for use in kernels
@@ -45,8 +46,8 @@ def med_from_array(D2:Array) -> Scalar:
 
 def gaussian_gram(X:Array,Y:Array,sigma:Array) -> Array:
     #Gaussian gram matrix
-    def Gaussian(x:Array,Y:Array,sigma:Array=sigma):
-        return jnp.exp(-0.5 * _l2_norm_squared(jnp.divide((x - y),self.sigma)))
+    def Gaussian(x:Array,y:Array,sigma:Array=sigma):
+        return jnp.exp(-0.5 * _l2_norm_squared(jnp.divide((x - y),sigma)))
 
     return vmap(vmap(Gaussian, (None, 0)), (0, None))(X, Y)
 
@@ -192,7 +193,6 @@ def learn_hyperparams(A: Array,
                       nfolds: int = 5,
                       step_num: int = 200,
                       separate_cme_lengthscales: bool = True,
-                      lambda_m_criterion: str = 'cme',
                       rng_key: Array = None,
                       verbose: bool = False):
     """Learn kernel lengthscales and ridge penalties by nfolds-fold CV.
@@ -225,6 +225,7 @@ def learn_hyperparams(A: Array,
     # mediator CME, output kernel fixed to g's k_M
     AX = jnp.concatenate((A, X), axis=1)
     K_M = gaussian_kernel(sigma_M).make_distance_matrix(M, M)
+
     if separate_cme_lengthscales:
         sigma0 = init_lengthscales(AX)
     else:
