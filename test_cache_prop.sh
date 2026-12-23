@@ -5,8 +5,8 @@
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=4G
 #SBATCH --time=00:15:00
-#SBATCH --output=cache_prop_test_%j.out
-#SBATCH --error=cache_prop_test_%j.err
+#SBATCH --output=logs/cache_prop_test_%j.out
+#SBATCH --error=logs/cache_prop_test_%j.err
 #SBATCH --mail-type=END,FAIL,TIME_LIMIT
 #SBATCH --mail-user=zaman.keinath-esmail.25@ucl.ac.uk
 
