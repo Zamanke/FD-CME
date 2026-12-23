@@ -11,7 +11,7 @@
 #SBATCH --mail-user=zaman.keinath-esmail.25@ucl.ac.uk
 
 # Set up the environment, stopping if anything fails
-module load conda || exit 1
+module load miniconda || exit 1
 source "$(conda info --base)/etc/profile.d/conda.sh" || exit 1
 conda activate FD-CME || { echo "conda activate failed" >&2; exit 1; }
 
