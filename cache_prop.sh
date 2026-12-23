@@ -25,4 +25,5 @@ python -c "import sys, sklearn, jax, joblib; print(sys.executable, sklearn.__ver
 
 python cache_propensities.py --DGP univariate \
     --n_list 1000 2000 4000 8000 16000 --n_seeds 200 \
-    --n_jobs $((SLURM_CPUS_PER_TASK / 2))
+    --n_jobs $((SLURM_CPUS_PER_TASK / 2)) \
+    "$@"
