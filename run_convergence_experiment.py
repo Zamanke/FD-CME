@@ -1,6 +1,5 @@
 import jax
 import jax.numpy as jnp
-import numpy as np
 
 from DGPs import DGP_univariate, DGP_high_dim_X, DGP_high_dim_M, DGP_high_dim_MX, DGP_high_dim_Y, DGP_binary
 from utils import Array,Scalar
@@ -13,7 +12,6 @@ import os
 from pathlib import Path
 import argparse
 from kernels import gaussian_kernel
-from functools import partial
 
 def analytic_DGP_quantities(DGP_name, u_scale):
     if DGP_name == 'DGP_binary':
@@ -29,6 +27,77 @@ def analytic_DGP_quantities(DGP_name, u_scale):
 
     return means, variances, probs
 
+#jit compile the settings
+_one_step_weights = jax.jit(one_step_weights_KRR)
+_plugin_weights = jax.jit(plugin_weights_KRR)
+_mog_mmd_os = jax.jit(MoG_MMD_os)
+_mog_mmd_pi = jax.jit(MoG_MMD_pi)
+_mmd_os = jax.jit(MMD_os)
+_mmd_pi = jax.jit(MMD_pi)
+
+class Checkpoint:
+    #allows recovery of already calculated seeds and hyperparameters if the job is preempted
+    _not_key = ("dr", "pi", "device")
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.rows, self.params = {}, {}
+        good = 0
+        if self.path.exists():
+            with open(self.path, "rb") as fh:
+                for line in fh:
+                    try:
+                        if not line.endswith(b"\n"):
+                            break
+                        rec = json.loads(line)
+                    except ValueError:
+                        break
+                    good += len(line)
+                    if "params" in rec:
+                        #recover hyperparameters
+                        self.params[tuple(rec["params_key"])] = rec["params"]
+                    else:
+                        #recover rows/seeds that have already been calculated
+                        self.rows[self._key(rec["row"])] = rec["row"]
+                        
+            # drop a line cut short by an interruption, so new lines are not appended to it
+            os.truncate(self.path, good)
+            print(f"Resuming from {self.path}: {len(self.rows)} results already done", flush=True)
+
+    def _key(self, row):
+        #get the key for the results
+        return tuple(sorted((k, v) for k, v in row.items() if k not in self._not_key))
+
+    def _append(self, rec):
+        #add rec to the end of the checkpoint file
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.path, "a") as fh:
+            fh.write(json.dumps(rec) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+
+    def get(self, settings):
+        #get the entire row (including results) corresponding to settings
+        return self.rows.get(self._key(settings))
+
+    def add(self, row):
+        self._append({"row": row})
+        self.rows[self._key(row)] = row
+
+    def get_params(self, DGP, dim, u_scale):
+        #either retrieve or learn hyperparameters for this DGP
+        key = (DGP.__name__, dim, u_scale)
+        if key not in self.params:
+            A, M, X, Y = DGP(3000, seed=1002, dim=dim, gt=False, u_scale=u_scale)
+            params = learn_hyperparams(A, M, X, Y, subsample=False, verbose=False, separate_cme_lengthscales=True)
+            params = [q.tolist() for q in params]
+            self._append({"params_key": key, "params": params})
+            self.params[key] = params
+        return tuple(jnp.asarray(q) for q in self.params[key])
+
+    def delete(self):
+        self.path.unlink(missing_ok=True)
+
 def _clip(p, c):
     #clip propensities to be in range (c, 1-c)
     return jnp.clip(p, c, 1 - c)
@@ -41,38 +110,46 @@ def _single_loop(data, *, n, a0, kA, kM, kX, kA_m, kX_m, lambda_os, lambda_pi, c
     """data: {'A','M','X','Y': (2n, d), 'p_ax','p_amx': (2, n, 2), 'p_full': (2n, 2)} for one seed."""
     
     A, M, X, Y = data["A"], data["M"], data["X"], data["Y"]
+
+    #train and test indices
     tr, te = slice(0, n), slice(n, 2 * n)
+
+    #clip the propensities
     p_ax, p_amx = _clip(data["p_ax"], clip), _clip(data["p_amx"], clip)
     one_step_kw = dict(kA=kA, kM=kM, kX=kX, kA_m=kA_m, kX_m=kX_m, lambda_m=lambda_os[0], lambda_y=lambda_os[1], a0=a0)
 
     # fold 1: nuisances fitted on tr, evaluated on te
-    dr_1, EIF_1 = one_step_weights_KRR(A[tr], M[tr], X[tr], A[te], M[te], X[te],
+    dr_1, EIF_1 = _one_step_weights(A[tr], M[tr], X[tr], A[te], M[te], X[te],
                                    p_ax[0], p_amx[0], **one_step_kw)
     if crossfit:
         # fold 2: nuisances fitted on te, evaluated on tr
-        dr_2, EIF_2 = one_step_weights_KRR(A[te], M[te], X[te], A[tr], M[tr], X[tr],
+        dr_2, EIF_2 = _one_step_weights(A[te], M[te], X[te], A[tr], M[tr], X[tr],
                                        p_ax[1], p_amx[1], **one_step_kw)
         w_te, w_tr = 0.5 * (dr_1 + EIF_2), 0.5 * (EIF_1 + dr_2)
     else:
         w_te, w_tr = dr_1, EIF_1
 
-    plugin = plugin_weights_KRR(A, M, X, _clip(data["p_full"], clip), kA=kA, kM=kM, kX=kX, kA_m=kA_m, kX_m=kX_m,
+    plugin = _plugin_weights(A, M, X, _clip(data["p_full"], clip), kA=kA, kM=kM, kX=kX, kA_m=kA_m, kX_m=kX_m,
                             lambda_m=lambda_pi[0], lambda_y=lambda_pi[1], a0=a0)
 
     if analytic:
-        div_dr = jnp.sqrt(MoG_MMD_os(Y[tr], Y[te], w_te, w_tr, means, variances, probs))
-        div_pi = jnp.sqrt(MoG_MMD_pi(Y, plugin, means, variances, probs))
+        div_dr = jnp.sqrt(_mog_mmd_os(Y[tr], Y[te], w_te, w_tr, means, variances, probs))
+        div_pi = jnp.sqrt(_mog_mmd_pi(Y, plugin, means, variances, probs))
     else:
-        div_dr = jnp.sqrt(MMD_os(Y[te], Y[tr], Y_truth, w_tr, w_te))
-        div_pi = jnp.sqrt(MMD_pi(Y, Y_truth, plugin))
+        div_dr = jnp.sqrt(_mmd_os(Y[te], Y[tr], Y_truth, w_tr, w_te))
+        div_pi = jnp.sqrt(_mmd_pi(Y, Y_truth, plugin))
     return {"dr": div_dr, "pi": div_pi}
 
 def run_convergence_sweep(DGP, n_list, seeds, *, params, dim=1, treatment=1, u_scale=0.,
                           x_method="reggbm", mx_method="reggbm",
                           y_rate=1, m_rate=1, min_n=None, a_x_rate=1, a_mx_rate=1,
                           analytic=False, true_data=None, crossfit=True,
-                          clip_propensities=1e-5, batch_size=None,
-                          cache_root="propensities", n_jobs=-1):
+                          clip_propensities=1e-5,
+                          cache_root="propensities", n_jobs=-1, checkpoint=None):
+    """Run every (n, seed) and return one result row for each.
+
+    checkpoint: make the job preemptible, to run on low-priority queues
+    """
 
     if analytic and DGP.__name__ not in ("DGP_binary", "DGP_univariate"):
         raise Exception("Analytic ground truth only works for binary or univariate DGP.")
@@ -81,7 +158,11 @@ def run_convergence_sweep(DGP, n_list, seeds, *, params, dim=1, treatment=1, u_s
         min_n = min(n_list)
 
     seeds = [int(s) for s in seeds]
+
+    #hyperparams if given
     lambda_m, lambda_y, sigma_A, sigma_M, sigma_X, sigma_A_m, sigma_X_m = params
+
+    #kernels
     kA, kM, kX, kA_m, kX_m = gaussian_kernel(sigma_A), gaussian_kernel(sigma_M), gaussian_kernel(sigma_X), gaussian_kernel(sigma_A_m), gaussian_kernel(sigma_X_m)
 
     if analytic:
@@ -97,37 +178,69 @@ def run_convergence_sweep(DGP, n_list, seeds, *, params, dim=1, treatment=1, u_s
                     a_x_rate=a_x_rate, a_mx_rate=a_mx_rate)
     rows = []
     for n in n_list:
-        save_propensities(DGP, n, seeds, root=cache_root, n_jobs=n_jobs, **cache_kw)
-        props = load_propensities(DGP, n, seeds, root=cache_root, **cache_kw)
+        settings = {s: {"n": n, "seed": s, "DGP": DGP.__name__, "dim": dim,
+                        "subsample": None, "a0": treatment, "u_scale": u_scale,
+                        "x_method": x_method, "mx_method": mx_method,
+                        "tabular_m": False, "tabular_y": False,
+                        "y_rate": y_rate, "m_rate": m_rate, "min_n": min_n,
+                        "a_x_rate": a_x_rate, "a_mx_rate": a_mx_rate,
+                        "analytic": analytic, "crossfit": crossfit,
+                        "clip_propensities": clip_propensities} for s in seeds}
+        done = {}
+        if checkpoint is not None:
+            #dictionary with row if the seed has been done and None if it hasn't
+            done = {s: checkpoint.get(settings[s]) for s in seeds}
 
-        data = [DGP(2 * n, seed=s, dim=dim, u_scale=u_scale) for s in seeds]   # same draws as the cache
-        xs = {"A": jnp.stack([d[0] for d in data]),
-              "M": jnp.stack([d[1] for d in data]),
-              "X": jnp.stack([d[2] for d in data]),
-              "Y": jnp.stack([d[3] for d in data]),
-              "p_ax": props["a_x"], "p_amx": props["a_mx"], "p_full": props["a_x_full"]}
+            #only include seeds that have been done (no None's)
+            done = {s: row for s, row in done.items() if row is not None}
 
-        f = partial(_single_loop, n=n, a0=treatment, kA=kA, kM=kM, kX=kX, kA_m=kA_m, kX_m=kX_m,
-                    lambda_os=(_scaled_lambda(lambda_m, n, m_rate, min_n),
-                             _scaled_lambda(lambda_y, n, y_rate, min_n)),
-                    lambda_pi=(_scaled_lambda(lambda_m, 2 * n, m_rate, min_n),
-                            _scaled_lambda(lambda_y, 2 * n, y_rate, min_n)),
-                    clip=clip_propensities, crossfit=crossfit, analytic=analytic,
-                    means=means, variances=variances, probs=probs, Y_truth=Y_truth)
-        out = jax.jit(lambda xs: jax.lax.map(f, xs, batch_size=batch_size))(xs)
-        out = jax.tree.map(np.asarray, out)
+        #seeds to do are ones that are not done
+        todo = [s for s in seeds if s not in done]
 
-        platform = jax.devices()[0].platform
-        for i, s in enumerate(seeds):
-            rows.append({"dr": float(out["dr"][i]), "pi": float(out["pi"][i]),
-                         "n": n, "seed": s, "DGP": DGP.__name__, "dim": dim,
-                         "subsample": None, "a0": treatment, "u_scale": u_scale,
-                         "x_method": x_method, "mx_method": mx_method,
-                         "tabular_m": False, "tabular_y": False,
-                         "y_rate": y_rate, "m_rate": m_rate, "min_n": min_n,
-                         "a_x_rate": a_x_rate, "a_mx_rate": a_mx_rate,
-                         "analytic": analytic, "device": platform, "crossfit": crossfit,
-                         "clip_propensities": clip_propensities})
+        if todo:
+            #Generate data on the CPU even when a GPU is available: the propensity cache compares
+            #exact bytes, and a GPU can round differently, which would trigger a full refit.
+            with jax.default_device(jax.devices("cpu")[0]):
+                #will calculate and save propensities if they are not already cached, to guarantee they can be loaded
+                save_propensities(DGP, n, todo, root=cache_root, n_jobs=n_jobs, **cache_kw)
+
+            #load existing propensities
+            props = load_propensities(DGP, n, todo, root=cache_root, **cache_kw)
+
+        for i, s in enumerate(todo):
+            with jax.default_device(jax.devices("cpu")[0]):
+                #same draws as the cache
+                data = DGP(2 * n, seed=s, dim=dim, u_scale=u_scale)   
+                
+            #move to the default device (the GPU if there is one)
+            xs = {k: jax.device_put(d, jax.devices()[0]) for k, d in zip("AMXY", data)}
+            
+            #put in the propensities as well
+            xs.update(p_ax=props["a_x"][i], p_amx=props["a_mx"][i], p_full=props["a_x_full"][i])
+
+            #get a dictionary with the MMDs
+            out = _single_loop(xs, n=n, a0=treatment, kA=kA, kM=kM, kX=kX, kA_m=kA_m, kX_m=kX_m,
+                               lambda_os=(_scaled_lambda(lambda_m, n, m_rate, min_n),
+                                          _scaled_lambda(lambda_y, n, y_rate, min_n)),
+                               lambda_pi=(_scaled_lambda(lambda_m, 2 * n, m_rate, min_n),
+                                          _scaled_lambda(lambda_y, 2 * n, y_rate, min_n)),
+                               clip=clip_propensities, crossfit=crossfit, analytic=analytic,
+                               means=means, variances=variances, probs=probs, Y_truth=Y_truth)
+
+            #make a row of the dictionary with all settings and results
+            row = {"dr": float(out["dr"]), "pi": float(out["pi"]), **settings[s],
+                   "device": jax.devices()[0].platform}
+            
+            if checkpoint is not None:
+                #write the row to the checkpoint file and add it to the dictionary in checkpoints class
+                checkpoint.add(row)
+
+            #add the row to the done dictionary
+            done[s] = row
+        print(f"n={n}: {len(todo)} seeds computed, {len(seeds) - len(todo)} from checkpoint", flush=True)
+
+        #this will be converted to a dataframe and saved
+        rows.extend(done[s] for s in seeds)
     return rows
 
 def _dir_name(root,DGP,dim):
@@ -135,6 +248,7 @@ def _dir_name(root,DGP,dim):
     return Path(root) / f"{DGP.__name__}_d{dim}"
 
 def _save(path, df, meta):
+    #save dataframe as pickle file and the json. First save to .tmp.pkl and then change the extension.
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp.pkl")
     df.to_pickle(tmp)
@@ -147,6 +261,7 @@ def _meta_path(path):
     return path.with_suffix(".json")
 
 def _path(root, DGP, *, dim, exp, kw):
+    #path for the .pkl file the dataframe is stored in
     d = _dir_name(root, DGP, dim)
     return d / f"e{exp}_{kw}.pkl"
 
@@ -185,54 +300,58 @@ def main():
 
     rows=[]
     exp = args.exp
+    path=_path("results", DGP, dim=dim, exp=exp, kw=args.kw)
+    
+    #start the checkpoint
+    checkpoint = Checkpoint(path.with_suffix(".ckpt.jsonl"))
     if exp == 1:
         for u in u_scale_list:
-            A,M,X,Y=DGP(3000, seed=1002, dim=dim,gt=False,u_scale=u)
-            params=learn_hyperparams(A,M,X,Y,subsample=False,verbose=False,separate_cme_lengthscales=True)
+            #learn or read the hyperparameters from the checkpoint
+            params=checkpoint.get_params(DGP, dim, u)
             for lam in args.KRR_rates:
                 res = run_convergence_sweep(DGP, n_list, seeds, params=params, dim=dim, u_scale=u,
                           x_method=args.x_method, mx_method=args.mx_method,
                           y_rate=lam, m_rate=lam, min_n=n_list[0],
-                          analytic=True, n_jobs=args.n_jobs)
+                          analytic=True, n_jobs=args.n_jobs, checkpoint=checkpoint)
                 rows.extend(res)
                 
     elif exp == 2:
         if len(args.KRR_rates) != len(args.prop_rates):
             raise Exception("Experiment 2 requires KRR_rates and prop_rates to have the same length")
         for u in u_scale_list:
-            A,M,X,Y=DGP(3000, seed=1002, dim=dim,gt=False,u_scale=u)
-            params=learn_hyperparams(A,M,X,Y,subsample=False,verbose=False,separate_cme_lengthscales=True)
+            #learn or read the hyperparameters from the checkpoint
+            params=checkpoint.get_params(DGP, dim, u)
             for j in range(len(args.KRR_rates)):
                 
                 res = run_convergence_sweep(DGP, n_list, seeds, params=params, dim=dim, u_scale=u,
                           x_method=args.x_method, mx_method=args.mx_method,
                           y_rate=args.KRR_rates[j], a_x_rate=args.prop_rates[j], min_n=n_list[0],
-                          analytic=True, n_jobs=args.n_jobs)
+                          analytic=True, n_jobs=args.n_jobs, checkpoint=checkpoint)
                 rows.extend(res)
 
     elif exp == 3:
         for u in u_scale_list:
-            A,M,X,Y=DGP(3000, seed=1002, dim=dim,gt=False,u_scale=u)
-            params=learn_hyperparams(A,M,X,Y,subsample=False,verbose=False,separate_cme_lengthscales=True)
+            #learn or read the hyperparameters from the checkpoint
+            params=checkpoint.get_params(DGP, dim, u)
             for lam in args.prop_rates:
                 res = run_convergence_sweep(DGP, n_list, seeds, params=params, dim=dim, u_scale=u,
                           x_method=args.x_method, mx_method=args.mx_method,
                           a_x_rate=lam, a_mx_rate=lam, min_n=n_list[0],
-                          analytic=True, n_jobs=args.n_jobs)
+                          analytic=True, n_jobs=args.n_jobs, checkpoint=checkpoint)
                 rows.extend(res)
         
     elif exp == 4:
         if len(args.KRR_rates) != len(args.prop_rates):
             raise Exception("Experiment 4 requires KRR_rates and prop_rates to have the same length")
         for u in u_scale_list:
-            A,M,X,Y=DGP(3000, seed=1002, dim=dim,gt=False,u_scale=u)
-            params=learn_hyperparams(A,M,X,Y,subsample=False,verbose=False,separate_cme_lengthscales=True)
+            #learn or read the hyperparameters from the checkpoint
+            params=checkpoint.get_params(DGP, dim, u)
             for j in range(len(args.KRR_rates)):
                 
                 res = run_convergence_sweep(DGP, n_list, seeds, params=params, dim=dim, u_scale=u,
                           x_method=args.x_method, mx_method=args.mx_method,
                           m_rate=args.KRR_rates[j], a_x_rate=args.prop_rates[j], a_mx_rate=args.prop_rates[j], min_n=n_list[0],
-                          analytic=True, n_jobs=args.n_jobs)
+                          analytic=True, n_jobs=args.n_jobs, checkpoint=checkpoint)
                 rows.extend(res)
     else:
         raise ValueError("Experiments must be a number between 1 and 4")
@@ -241,13 +360,10 @@ def main():
                 "DGP": DGP.__name__, "dim": dim, "u_scales": u_scale_list,
                 "x_method": args.x_method, "mx_method":args.mx_method, "kind": args.exp}
 
-    root="results"
-    path=_path(root, DGP, dim=dim, exp=exp, kw=args.kw)
     df = pd.DataFrame(rows)
     _save(path, df, meta)
+    checkpoint.delete()
 
 if __name__=="__main__":
     main()
-    
-
     

@@ -53,6 +53,7 @@ def _meta_path(path):
     return path.with_suffix(".json")
 
 def _model_inputs(A, M, X, use_m):
+    #for use in the checksums
     return (A, X, M) if use_m else (A, X)
 
 def _data_checksums(data):
@@ -85,6 +86,7 @@ def _seeds_to_fit(existing, seeds, checksums, overwrite):
     return [s for s in seeds if s not in existing or existing[s][1] != checksums[s]]
 
 def _atomic_save(path, arr, meta):
+    #save propensities as .npy file and the json. First save to .tmp.npy and then change the extension.
     tmp = path.with_suffix(".tmp.npy")
     np.save(tmp, arr)
     os.replace(tmp, path)
@@ -93,6 +95,7 @@ def _atomic_save(path, arr, meta):
     os.replace(tmp_meta, _meta_path(path))
 
 def _fit_predict(A, F, F_eval, n_fit, method, n_jobs=1):
+    #fit the propensity model on A and F, and predict on F_eval
     return estimate_propensity(A[:n_fit], F[:n_fit], method=method, jobs=n_jobs).predict_proba(F_eval)
 
 def _generate(DGP, n, seeds, dim, u_scale):
