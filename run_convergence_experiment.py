@@ -222,8 +222,8 @@ def run_convergence_sweep(DGP, n_list, seeds, *, params, dim=1, treatment=1, u_s
             out = _single_loop(xs, n=n, a0=treatment, kA=kA, kM=kM, kX=kX, kA_m=kA_m, kX_m=kX_m,
                                lambda_os=(_scaled_lambda(lambda_m, n, m_rate, min_n),
                                           _scaled_lambda(lambda_y, n, y_rate, min_n)),
-                               lambda_pi=(_scaled_lambda(lambda_m, 2 * n, m_rate, min_n),
-                                          _scaled_lambda(lambda_y, 2 * n, y_rate, min_n)),
+                               lambda_pi=(_scaled_lambda(lambda_m, 2*n, m_rate, 2*min_n),
+                                          _scaled_lambda(lambda_y, 2*n, y_rate, 2*min_n)),
                                clip=clip_propensities, crossfit=crossfit, analytic=analytic,
                                means=means, variances=variances, probs=probs, Y_truth=Y_truth)
 
