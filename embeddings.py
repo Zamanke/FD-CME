@@ -6,350 +6,84 @@ from kernels import gaussian_kernel
 from utils import Array,Scalar
 from KRR_utils import KRR,ard_median_heuristic,iso_median_heuristic,optimise,optimise_lambda, learn_hyperparams
 from jax import vmap
+from functools import partial
+import jax
+import jax.numpy as jnp
 
-def compute_EIF_a0(A_tr:Array,
-                   M_tr:Array,
-                   X_tr:Array,
-                   Y_tr:Array,
-                   A_te:Array,
-                   M_te:Array,
-                   X_te:Array,
-                   Y_te:Array,
-                   a0:int=1,
-                   subsample:bool=True,
-                   a_x_method:str='logistic',
-                   a_mx_method:str='logistic',
-                   params=None, 
-                   tabular_m:bool=False, 
-                   tabular_y:bool=False,
-                   y_rate:Scalar=1,
-                   m_rate:Scalar=1,
-                   min_n=250, 
-                   a_x_rate:Scalar=1,
-                   a_mx_rate:Scalar=1,
-                   clip_propensities=0):
-    """compute the one-step estimator for the counterfactual mean embedding under the front door criterion.
-    We can't write the mean embedding in closed form as the feature map is infinite-dimensional, so instead we calculate
-    two terms which, combined with the kernels on the training and test outcomes, can then be used to evalue MMDs, sample from the
-    counterfactual, etc.
+
+@jax.jit
+def gram(kernel, X, x, rows, cols):
+    """Block (rows, cols) of the Gram matrix kernel(X, x)."""
+    return kernel.make_distance_matrix(X[rows], x[cols])
+
+
+def sample_landmarks(rng_key, n, n_landmarks):
+    """Uniform draw of min(n_landmarks, n) sorted row indices, without replacement.
+    n and n_landmarks must be static under jit."""
+    return jnp.sort(jax.random.permutation(rng_key, n)[:min(n_landmarks, n)])
+
+
+def _retained_whitening(W, jitter):
+    """G = V D^{-1/2} on the eigenspace of W with eigenvalues > jitter * max; (m, m).
+    Dropped directions are zero columns so the shape is static."""
+    evals, evecs = jnp.linalg.eigh(W)
+    keep = evals > jitter * jnp.maximum(evals[-1], 0.)
+    return jnp.where(keep, evecs / jnp.sqrt(jnp.where(keep, evals, 1.)), 0.)
+
+
+def _projected_nystrom_coefficients(C, W, rhs_landmarks, ridge, jitter):
+    """b = C (C^T C + ridge W)^+ rhs_landmarks, evaluated in whitened coordinates.
+
+    C : (n, m) K[T, L]  
+    W : (m, m) K[L, L]
+    rhs_landmarks : (m, k)  
+    returns (n, k)
+    """
+    G = _retained_whitening(W, jitter)
+    phi = C @ G
+    inner = phi.T @ phi + ridge * jnp.eye(phi.shape[1])
+    return phi @ jnp.linalg.solve(inner, G.T @ rhs_landmarks)
+
+
+def _blocked_rhs(rhs_block, n, block):
+    """(1/n) sum_j rhs_block(cols)[:, j] over all n columns, `block` columns at a time.
+
+    rhs_block : maps (b,) column indices to an (m, b) matrix
     
-    setting tabular_m to True means we calculate the conditional mean embedding of m using 
-        tabular methods instead of ridge regression. Only works if m and x are binary.
-    setting tabular_y to True means calculating the conditional mean embeddings of m and y uing
-        tabular methods instead of ridge regression. Integrals involving the mean embedding of y are
-        then done using tabular methods as well. Only works if m and x are binary."""
-    
-    n_tr=Y_tr.shape[0]
-    n_te=Y_te.shape[0]
-    d_m=M_tr.shape[1]
-    d_x=X_tr.shape[1]
+    The last block is padded with repeats of column n-1 which get weight zero so
+    every scan step has the same shape. Returns (m, 1).
+    """
+    block = min(block, n)
+    n_blocks = -(-n // block)
+    idx = jnp.arange(n_blocks * block).reshape(n_blocks, block)
 
-    if params is None:
-        print('learning hyperparameters')
-        lambda_m,lambda_y,sigma_A,sigma_M,sigma_X=learn_hyperparams(A_tr,M_tr,X_tr,Y_tr,subsample=subsample)
-    elif params is not None:
-        lambda_m,lambda_y,sigma_A,sigma_M,sigma_X=params
+    def step(total, j):
+        return total + rhs_block(jnp.minimum(j, n - 1)) @ (j < n).astype(total.dtype), None
 
-    lambda_y = (n_tr/min_n) ** (1-y_rate) * lambda_y
-    lambda_m = (n_tr/min_n) ** (1-m_rate) * lambda_m
+    shape = jax.eval_shape(rhs_block, idx[0])
+    total, _ = jax.lax.scan(step, jnp.zeros(shape.shape[0], shape.dtype), idx)
+    return (total / n)[:, None]
 
-    n_a_x = int(n_tr ** a_x_rate)
-    n_a_mx = int(n_tr ** a_mx_rate)
 
-    
-    A_kernel = gaussian_kernel(sigma_A)
-    M_kernel = gaussian_kernel(sigma_M)
-    X_kernel = gaussian_kernel(sigma_X)
+def _nystrom_nuisances(A, M, X, L, *, kA, kM, kX, kA_m, kX_m, lambda_m, a0, jitter):
+    """Landmark Gram blocks shared by the one-step and plug-in estimators.
 
-    #training-training kernel matrices
-    K_AA=A_kernel.make_distance_matrix(A_tr,A_tr)
-    K_MM=M_kernel.make_distance_matrix(M_tr,M_tr)
-    K_XX=X_kernel.make_distance_matrix(X_tr,X_tr)
+    returns C : (n, m) K_AMX[T, L]
+            W : (m, m) K_AMX[L, L]
+            B : (m, m) such that mu_m(a0, x)[L] = B @ k_X_m(X[L], x), where mu_m is
+                the projected Nystrom estimate of E[k_M(M[L], M) | A=a0, X=x]
+    """
+    T = jnp.arange(A.shape[0])
+    a0_row = a0 * jnp.ones((1, A.shape[1]))
 
-    #training-test kernel matrices
-    K_Xx=X_kernel.make_distance_matrix(X_tr,X_te)
-    K_Mm=M_kernel.make_distance_matrix(M_tr,M_te)
-    K_Aa=A_kernel.make_distance_matrix(A_tr,A_te)
+    K_MM = gram(kM, M, M, T, L)
+    C = gram(kA, A, A, T, L) * gram(kX, X, X, T, L) * K_MM
+    C_m = gram(kA_m, A, A, T, L) * gram(kX_m, X, X, T, L)
 
-    #learn propensities
-    a_x =estimate_propensity(np.array(A_tr[:n_a_x,:]),
-                             np.array(X_tr[:n_a_x,:]),
-                             method=a_x_method)
-    
-    a_mx = estimate_propensity(np.array(A_tr[:n_a_mx,:]),
-                               np.concatenate((np.array(X_tr[:n_a_mx,:]),np.array(M_tr[:n_a_mx,:])),axis=1),
-                               method=a_mx_method)
-
-    K_A1=A_kernel.make_distance_matrix(A_tr,jnp.array([[1.]]))
-    K_A0=A_kernel.make_distance_matrix(A_tr,jnp.array([[0.]]))
-    K_Aa0=A_kernel.make_distance_matrix(A_tr,a0*jnp.ones(A_te.shape))
-
-    #array of probabilities of each treatment a for each data point of shape (N,2)
-    p_a_x_array=jnp.maximum(
-            jnp.minimum(
-                jnp.array(a_x.predict_proba(np.array(X_te))),
-                1-clip_propensities),
-            clip_propensities)
-    p_a_mx_array=jnp.maximum(
-            jnp.minimum(
-                jnp.array(a_mx.predict_proba(np.concatenate((np.array(X_te),np.array(M_te)),axis=1))),
-                1-clip_propensities),
-            clip_propensities)
-    
-    #array of the probability of treatment a0|x for each data point of shape (N,)
-    p_a0_x = a0*p_a_x_array[:,1] + (1-a0)*p_a_x_array[:,0]
-
-    #array of the probability of observed treatment a|x for each data point of shape (N,)
-    p_a_x = (jnp.multiply(A_te.ravel(),p_a_x_array[:,1]) 
-             + jnp.multiply((jnp.ones(A_te.ravel().shape)-A_te.ravel()),p_a_x_array[:,0]))
-    
-    #array of the probability of treatment a0|m,x for each data point of shape (N,)
-    p_a0_mx = a0*p_a_mx_array[:,1] + (1-a0)*p_a_mx_array[:,0]
-
-    #array of the probability of observed treatment a|m,x for each data point of shape (N,)
-    p_a_mx = (jnp.multiply(A_te.ravel(),p_a_mx_array[:,1]) 
-              + jnp.multiply((jnp.ones(A_te.ravel().shape)-A_te.ravel()),p_a_mx_array[:,0]))
-    
-    #array of density ratios p(m|a0,x)/p(m|a,x) for each data point of shape (N,)
-    dr_array = jnp.multiply(jnp.where(jnp.logical_and(p_a_mx!=0, p_a0_mx !=0),
-                                      jnp.divide(p_a0_mx,p_a_mx),
-                                      1),
-                            jnp.where(jnp.logical_and(p_a_x!=0, p_a0_x!=0),
-                                      jnp.divide(p_a_x,p_a0_x),
-                                      1))
-
-    #tile this density ratio n times to form an NxN matrix where each row is the dr_array vector above
-    dr_mat=jnp.tile(dr_array,(n_tr,1))
-
-    #array for indicator term 1[a=a0]
-    indicator_array = A_te.ravel() == a0*jnp.ones(A_te.ravel().shape)
-
-    #matrix where each row is the array 1[a=a0]/p(a0|x)
-    p_a0_x_reciprocal_mat=jnp.tile(jnp.divide(indicator_array,p_a0_x),(n_tr,1))
-
-    #compute average K_Aa matrix given x
-    K_Api=jnp.outer(K_A1,p_a_x_array[:,1])+jnp.outer(K_A0,p_a_x_array[:,0])
-
-    if tabular_y:
-        m_ax = estimate_propensity(np.array(M_tr),np.concatenate((np.array(A_tr),np.array(X_tr)),axis=1),
-                                   method=a_mx_method)
-        a0_vec=a0*jnp.ones(A_te.shape)
-        p_m_a0x_array=jnp.array(m_ax.predict_proba(np.concatenate((np.array(a0_vec),np.array(X_te)),axis=1)))
-
-        embedder=mu_y_amx()
-        embedder.train(jnp.concatenate((A_tr,M_tr,X_tr),axis=1))
-        first_term_mat=jnp.multiply(dr_mat,embedder.predict(jnp.concatenate((A_te,M_te,X_te),axis=1)))
-        first_term=1/n_te * first_term_mat.sum(axis=1).reshape(-1,1)
-
-        mu_y_1mx=embedder.predict(jnp.concatenate((jnp.ones(A_te.shape),M_te,X_te),axis=1))
-        mu_y_0mx=embedder.predict(jnp.concatenate((jnp.zeros(A_te.shape),M_te,X_te),axis=1))
-
-        mu_y_a1x=embedder.predict(jnp.concatenate((A_te,jnp.ones(M_te.shape),X_te),axis=1))
-        mu_y_a0x=embedder.predict(jnp.concatenate((A_te,jnp.zeros(M_te.shape),X_te),axis=1))
-
-        mu_y_11x=embedder.predict(jnp.concatenate((jnp.ones(A_te.shape),jnp.ones(M_te.shape),X_te),axis=1))
-        mu_y_01x=embedder.predict(jnp.concatenate((jnp.zeros(A_te.shape),jnp.ones(M_te.shape),X_te),axis=1))
-        mu_y_10x=embedder.predict(jnp.concatenate((jnp.ones(A_te.shape),jnp.zeros(M_te.shape),X_te),axis=1))
-        mu_y_00x=embedder.predict(jnp.concatenate((jnp.zeros(A_te.shape),jnp.zeros(M_te.shape),X_te),axis=1))
-
-        p_1_x_mat = jnp.tile(p_a_x_array[:,1],(n_tr,1))
-        p_0_x_mat = jnp.tile(p_a_x_array[:,0],(n_tr,1))
-        
-        p_1_a0x_mat = jnp.tile(p_m_a0x_array[:,1],(n_tr,1))
-        p_0_a0x_mat = jnp.tile(p_m_a0x_array[:,0],(n_tr,1))
-
-        mu_y_mu_a = jnp.multiply(mu_y_1mx,p_1_x_mat) + jnp.multiply(mu_y_0mx, p_0_x_mat)
-        mu_y_mu_m = jnp.multiply(mu_y_a1x,p_1_a0x_mat) + jnp.multiply(mu_y_a0x,p_0_a0x_mat)
-
-        mu_y_mu_a_mu_m = (jnp.multiply(mu_y_11x,jnp.multiply(p_1_a0x_mat,p_1_x_mat)) + 
-                          jnp.multiply(mu_y_10x,jnp.multiply(p_0_a0x_mat,p_1_x_mat)) + 
-                          jnp.multiply(mu_y_01x,jnp.multiply(p_1_a0x_mat,p_0_x_mat)) + 
-                          jnp.multiply(mu_y_00x,jnp.multiply(p_0_a0x_mat,p_0_x_mat)))
-        
-        second_term_mat = jnp.multiply(p_a0_x_reciprocal_mat,(mu_y_mu_a-mu_y_mu_a_mu_m))
-        second_term=1/n_te * second_term_mat.sum(axis=1).reshape(-1,1)
-
-        third_term_mat=mu_y_mu_m
-        third_term=1/n_te * third_term_mat.sum(axis=1).reshape(-1,1)
-
-        EIF_estimate=second_term+third_term-first_term
-
-    elif tabular_m:
-        m_ax = estimate_propensity(np.array(M_tr),np.concatenate((np.array(A_tr),np.array(X_tr)),axis=1),
-                                   method=a_mx_method)
-        a0_vec=a0*jnp.ones(A_te.shape)
-        p_m_a0x_array=jnp.array(m_ax.predict_proba(np.concatenate((np.array(a0_vec),np.array(X_te)),axis=1)))
-
-        K_M1=M_kernel.make_distance_matrix(M_tr,jnp.array([[1.]]))
-        K_M0=M_kernel.make_distance_matrix(M_tr,jnp.array([[0.]]))
-
-        mu_m_a0x=jnp.outer(K_M1,p_m_a0x_array[:,1])+jnp.outer(K_M0,p_m_a0x_array[:,0])
-        
-        K_AA_XX=jnp.multiply(K_AA,K_XX)
-        K_AA_MM_XX=jnp.multiply(K_AA_XX,K_MM)
-        
-        K_Mm_Xx=jnp.multiply(K_Xx,K_Mm)
-        first_term_mat=jnp.multiply(dr_mat,jnp.multiply(K_Aa,K_Mm_Xx))
-        first_term_vec=1/n_te * first_term_mat.sum(axis=1).reshape(-1,1)
-
-        second_term_mat = (jnp.multiply(p_a0_x_reciprocal_mat,
-                                           (jnp.multiply(K_Api,K_Mm_Xx)
-                                            -jnp.multiply(jnp.multiply(K_Api,mu_m_a0x),K_Xx))))
-        second_term_vec=1/n_te * second_term_mat.sum(axis=1).reshape(-1,1)
-
-        third_term_mat=jnp.multiply(jnp.multiply(K_Aa,mu_m_a0x),K_Xx)
-        third_term_vec=1/n_te * third_term_mat.sum(axis=1).reshape(-1,1)
-
-        EIF_estimate=jnp.linalg.solve((K_AA_MM_XX+lambda_y*jnp.eye(n_tr)),
-                                      second_term_vec+third_term_vec-first_term_vec)
-
-    else:
-        K_AA_XX=jnp.multiply(K_AA,K_XX)
-        K_AA_MM_XX=jnp.multiply(K_AA_XX,K_MM)
-        
-        mu_m_a0x=K_MM@jnp.linalg.solve((K_AA_XX+lambda_m*jnp.eye(n_tr)),jnp.multiply(K_Aa0,K_Xx))
-        K_Mm_Xx=jnp.multiply(K_Xx,K_Mm)
-        first_term_mat=jnp.multiply(dr_mat,jnp.multiply(K_Aa,K_Mm_Xx))
-        first_term_vec=1/n_te * first_term_mat.sum(axis=1).reshape(-1,1)
-
-        second_term_mat = (jnp.multiply(p_a0_x_reciprocal_mat,
-                                           (jnp.multiply(K_Api,K_Mm_Xx)
-                                            -jnp.multiply(jnp.multiply(K_Api,mu_m_a0x),K_Xx))))
-        second_term_vec=1/n_te * second_term_mat.sum(axis=1).reshape(-1,1)
-
-        third_term_mat=jnp.multiply(jnp.multiply(K_Aa,mu_m_a0x),K_Xx)
-        third_term_vec=1/n_te * third_term_mat.sum(axis=1).reshape(-1,1)
-
-        EIF_estimate=jnp.linalg.solve((K_AA_MM_XX+lambda_y*jnp.eye(n_tr)),
-                                      second_term_vec+third_term_vec-first_term_vec)
-    
-    
-
-    return (dr_array/n_te).reshape(-1,1),EIF_estimate.reshape(-1,1)
-
-def compute_plugin_a0(A_tr:Array,
-                      M_tr:Array,
-                      X_tr:Array,
-                      Y_tr:Array,
-                      a0:int=1,
-                      subsample:bool=False,
-                      a_x_method:str='logistic',
-                      params=None,
-                      tabular_m:bool=False,
-                      tabular_y:bool=False,
-                      y_rate:Scalar=1,
-                      m_rate:Scalar=1,
-                      min_n=250,
-                      a_x_rate:Scalar=1,
-                      clip_propensities=0):
-    """compute the plug-in estimator for the counterfactual mean embedding under the front door criterion.
-    We can't write the mean embedding in closed form as the feature map is infinite-dimensional, so instead we calculate
-    a term which, combined with the kernel on the training outcomes, can then be used to evalue MMDs, sample from the
-    counterfactual, etc.
-    
-    setting tabular_m to True means we calculate the conditional mean embedding of m using 
-        tabular methods instead of ridge regression. Only works if m and x are binary.
-    setting tabular_y to True means calculating the conditional mean embeddings of m and y uing
-        tabular methods instead of ridge regression. Integrals involving the mean embedding of y are
-        then done using tabular methods as well. Only works if m and x are binary."""
-        
-    n_tr=Y_tr.shape[0]
-    d_m=M_tr.shape[1]
-    d_x=X_tr.shape[1]
-    #compute kernel bandwidths (median heuristic) and resulting kernels
-    
-    if params is None:
-        print('learning hyperparameters')
-        lambda_m,lambda_y,sigma_A,sigma_M,sigma_X=learn_hyperparams(A_tr,M_tr,X_tr,Y_tr,subsample=subsample)
-    elif params is not None:
-        lambda_m,lambda_y,sigma_A,sigma_M,sigma_X=params
-
-    lambda_y = (n_tr/min_n) ** (1-y_rate) * lambda_y
-    lambda_m = (n_tr/min_n) ** (1-m_rate) * lambda_m
-
-    n_a_x = int(n_tr ** a_x_rate)
-
-    A_kernel = gaussian_kernel(sigma_A)
-    K_AA=A_kernel.make_distance_matrix(A_tr,A_tr)
-    M_kernel = gaussian_kernel(sigma_M)
-    K_MM=M_kernel.make_distance_matrix(M_tr,M_tr)
-    X_kernel = gaussian_kernel(sigma_X)
-    K_XX=X_kernel.make_distance_matrix(X_tr,X_tr)
-
-    K_AA_XX=jnp.multiply(K_AA,K_XX)
-    K_AA_MM_XX=jnp.multiply(K_AA_XX,K_MM)
-
-    #learn propensity and density ratio functions
-    a_x =estimate_propensity(np.array(A_tr[:n_a_x,:]),
-                             np.array(X_tr[:n_a_x,:]),
-                             method=a_x_method)
-    
-    K_A1=A_kernel.make_distance_matrix(A_tr,jnp.array([[1.]]))
-    K_A0=A_kernel.make_distance_matrix(A_tr,jnp.array([[0.]]))
-    K_Aa0=A_kernel.make_distance_matrix(A_tr,a0*jnp.ones(A_tr.shape))
-
-    p_a_x_array=jnp.maximum(
-            jnp.minimum(
-                jnp.array(a_x.predict_proba(np.array(X_tr))),
-                1-clip_propensities),
-            clip_propensities)
-    
-    
-
-    #compute average K_Aa matrix given x
-    K_Api=jnp.outer(K_A1,p_a_x_array[:,1])+jnp.outer(K_A0,p_a_x_array[:,0])
-
-    if tabular_y:
-        m_ax = estimate_propensity(np.array(M_tr),np.concatenate((np.array(A_tr),np.array(X_tr)),axis=1),
-                                   method=a_x_method)
-        a0_vec=a0*jnp.ones(A_tr.shape)
-        p_m_a0x_array=jnp.array(m_ax.predict_proba(np.concatenate((np.array(a0_vec),np.array(X_tr)),axis=1)))
-
-        embedder=mu_y_amx()
-        embedder.train(jnp.concatenate((A_tr,M_tr,X_tr),axis=1))
-        mu_y_11x=embedder.predict(jnp.concatenate((jnp.ones(A_tr.shape),jnp.ones(M_tr.shape),X_tr),axis=1))
-        mu_y_01x=embedder.predict(jnp.concatenate((jnp.zeros(A_tr.shape),jnp.ones(M_tr.shape),X_tr),axis=1))
-        mu_y_10x=embedder.predict(jnp.concatenate((jnp.ones(A_tr.shape),jnp.zeros(M_tr.shape),X_tr),axis=1))
-        mu_y_00x=embedder.predict(jnp.concatenate((jnp.zeros(A_tr.shape),jnp.zeros(M_tr.shape),X_tr),axis=1))
-        
-        p_1_x_mat = jnp.tile(p_a_x_array[:,1],(n_tr,1))
-        p_0_x_mat = jnp.tile(p_a_x_array[:,0],(n_tr,1))
-        
-        p_1_a0x_mat = jnp.tile(p_m_a0x_array[:,1],(n_tr,1))
-        p_0_a0x_mat = jnp.tile(p_m_a0x_array[:,0],(n_tr,1))
-
-        plugin_mat = (jnp.multiply(mu_y_11x,jnp.multiply(p_1_a0x_mat,p_1_x_mat)) + 
-                          jnp.multiply(mu_y_10x,jnp.multiply(p_0_a0x_mat,p_1_x_mat)) + 
-                          jnp.multiply(mu_y_01x,jnp.multiply(p_1_a0x_mat,p_0_x_mat)) + 
-                          jnp.multiply(mu_y_00x,jnp.multiply(p_0_a0x_mat,p_0_x_mat)))
-
-        plugin=1/n_tr * plugin_mat.sum(axis=1).reshape(-1,1)
-
-    elif tabular_m:
-        m_ax = estimate_propensity(np.array(M_tr),np.concatenate((np.array(A_tr),np.array(X_tr)),axis=1),
-                                   method=a_x_method)
-        a0_vec=a0*jnp.ones(A_tr.shape)
-        p_m_a0x_array=jnp.array(m_ax.predict_proba(np.concatenate((np.array(a0_vec),np.array(X_tr)),axis=1)))
-        
-        K_M1=M_kernel.make_distance_matrix(M_tr,jnp.array([[1.]]))
-        K_M0=M_kernel.make_distance_matrix(M_tr,jnp.array([[0.]]))
-
-        mu_m_a0x=jnp.outer(K_M1,p_m_a0x_array[:,1])+jnp.outer(K_M0,p_m_a0x_array[:,0])
-
-        plugin_mat= jnp.multiply(jnp.multiply(K_Api,mu_m_a0x),K_XX)
-        plugin_vec= 1/n_tr * plugin_mat.sum(axis=1).reshape(-1,1)
-
-        plugin=jnp.linalg.solve((K_AA_MM_XX+lambda_y*jnp.eye(n_tr)),plugin_vec)
-
-    else:
-        mu_m_a0x=K_MM@jnp.linalg.solve((K_AA_XX+lambda_m*jnp.eye(n_tr)),jnp.multiply(K_Aa0,K_XX))
-        
-        plugin_mat= jnp.multiply(jnp.multiply(K_Api,mu_m_a0x),K_XX)
-        plugin_vec= 1/n_tr * plugin_mat.sum(axis=1).reshape(-1,1)
-    
-        plugin=jnp.linalg.solve((K_AA_MM_XX+lambda_y*jnp.eye(n_tr)),plugin_vec)
-        
-    return plugin.reshape(-1,1)
+    coef = _projected_nystrom_coefficients(C_m, C_m[L], jnp.eye(L.size), lambda_m, jitter)
+    K_Aa0_m = kA_m.make_distance_matrix(A[L], a0_row)# (m, 1)
+    B = (K_MM.T @ coef) * K_Aa0_m.T
+    return C, C[L], B
 
 def one_step_weights_KRR(A_tr, M_tr, X_tr, A_te, M_te, X_te, p_a_x_array, p_a_mx_array, *,
                      kA, kM, kX, kA_m, kX_m, lambda_m, lambda_y, a0):
@@ -442,6 +176,81 @@ def plugin_weights_KRR(A, M, X, p_a_x_array, *, kA, kM, kX, kA_m, kX_m, lambda_m
     #weights for \iiint E[phi(Y)|M=m,A=a,X=x] p(dm|a0,x) p(da|x) p(dx)
     rhs = (K_Api * mu_m_a0x * K_XX).mean(axis=1)[:, None]
     return jnp.linalg.solve(K_AA_MM_XX + lambda_y * jnp.eye(n), rhs)
+
+@partial(jax.jit, static_argnames=("block",))
+def one_step_weights_nystrom(A_tr, M_tr, X_tr, A_te, M_te, X_te, p_a_x_array, p_a_mx_array, *,
+                             kA, kM, kX, kA_m, kX_m, lambda_m, lambda_y, a0,
+                             landmarks, block=2048, jitter=1e-8):
+    """Projected Nystrom version of one_step_weights_KRR (one crossfit direction).
+
+    p_a_x_array  : (n_te, 2) P(A=0|x), P(A=1|x) at X_te (already clipped)
+    p_a_mx_array : (n_te, 2) P(A=0|m,x), P(A=1|m,x) at (X_te, M_te) (already clipped)
+    landmarks    : (m,) indices of sample_landmarks
+    block        : number of test columns held in memory at once (static)
+    returns      : density ratio weights on te (n_te, 1), regression weights on tr (n_tr, 1)
+    """
+    L = landmarks
+    n_te, d_a = A_te.shape
+    C, W, B = _nystrom_nuisances(A_tr, M_tr, X_tr, L, kA=kA, kM=kM, kX=kX, kA_m=kA_m,
+                                 kX_m=kX_m, lambda_m=lambda_m, a0=a0, jitter=jitter)
+
+    # density ratios and inverse propensities, all (n_te,)
+    a = A_te.ravel()
+    p_a0_x = a0 * p_a_x_array[:, 1] + (1 - a0) * p_a_x_array[:, 0]
+    p_a_x = a * p_a_x_array[:, 1] + (1 - a) * p_a_x_array[:, 0]
+    p_a0_mx = a0 * p_a_mx_array[:, 1] + (1 - a0) * p_a_mx_array[:, 0]
+    p_a_mx = a * p_a_mx_array[:, 1] + (1 - a) * p_a_mx_array[:, 0]
+    dr_array = (p_a0_mx / p_a_mx) * (p_a_x / p_a0_x)
+    reciprocal = (a == a0) / p_a0_x
+
+    K_A1 = kA.make_distance_matrix(A_tr[L], jnp.ones((1, d_a)))
+    K_A0 = kA.make_distance_matrix(A_tr[L], jnp.zeros((1, d_a)))
+
+    def rhs_block(j):
+        K_Aa = gram(kA, A_tr, A_te, L, j)
+        K_Mm = gram(kM, M_tr, M_te, L, j)
+        K_Xx = gram(kX, X_tr, X_te, L, j)
+        K_Api = K_A1 * p_a_x_array[j, 1] + K_A0 * p_a_x_array[j, 0]
+        mu_m_a0x = B @ gram(kX_m, X_tr, X_te, L, j)
+
+        #p(m|a0,x)/p(m|a,x) * E[phi(Y)|M=m,A=a,X=x]
+        first = dr_array[j] * K_Aa * K_Mm
+        #I[a=a0]/p(a0|x) * ( \int E[phi(Y)|m,a,x] p(da|x) - \iint E[phi(Y)|m,a,x] p(dm|a0,x) p(da|x) )
+        second = reciprocal[j] * K_Api * (K_Mm - mu_m_a0x)
+        #\int E[phi(Y)|M=m,A=a,X=x] p(dm|a0,x)
+        third = K_Aa * mu_m_a0x
+        return K_Xx * (second + third - first)
+
+    rhs = _blocked_rhs(rhs_block, n_te, block)
+    regression = _projected_nystrom_coefficients(C, W, rhs, lambda_y, jitter)
+    return (dr_array / n_te)[:, None], regression
+
+@partial(jax.jit, static_argnames=("block",))
+def plugin_weights_nystrom(A, M, X, p_a_x_array, *, kA, kM, kX, kA_m, kX_m, lambda_m, lambda_y, a0,
+                           landmarks, block=2048, jitter=1e-8):
+    """Projected Nystrom version of plugin_weights_KRR.
+
+    p_a_x_array : (n, 2) P(A=0|x), P(A=1|x) at X (already clipped)
+    landmarks   : (m,) distinct row indices into the sample (sample_landmarks)
+    block       : number of columns held in memory at once (static)
+    returns     : (n, 1)
+    """
+    L = landmarks
+    n, d_a = A.shape
+    C, W, B = _nystrom_nuisances(A, M, X, L, kA=kA, kM=kM, kX=kX, kA_m=kA_m,
+                                 kX_m=kX_m, lambda_m=lambda_m, a0=a0, jitter=jitter)
+
+    K_A1 = kA.make_distance_matrix(A[L], jnp.ones((1, d_a)))
+    K_A0 = kA.make_distance_matrix(A[L], jnp.zeros((1, d_a)))
+
+    def rhs_block(j):
+        #\iiint E[phi(Y)|M=m,A=a,X=x] p(dm|a0,x) p(da|x) p(dx)
+        K_Api = K_A1 * p_a_x_array[j, 1] + K_A0 * p_a_x_array[j, 0]
+        mu_m_a0x = B @ gram(kX_m, X, X, L, j)
+        return K_Api * mu_m_a0x * gram(kX, X, X, L, j)
+
+    rhs = _blocked_rhs(rhs_block, n, block)
+    return _projected_nystrom_coefficients(C, W, rhs, lambda_y, jitter)
 
 
 def MMD(X:Array,
