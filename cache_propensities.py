@@ -1,4 +1,5 @@
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -12,20 +13,40 @@ import propensities
 from propensities import estimate_propensity
 import argparse
 from joblib import Parallel, delayed
-from DGPs import DGP_univariate, DGP_binary
+from DGPs import (DGP_univariate, DGP_binary, DGP_null_AM, DGP_null_MY, DGP_null_none,
+                  DGP_mean, DGP_variance, DGP_skewness, DGP_kurtosis, DGP_variant)
+
+#DGPs available from the command line
+DGPS = {"univariate": DGP_univariate, "binary": DGP_binary,
+        "null_AM": DGP_null_AM, "null_MY": DGP_null_MY, "null_none": DGP_null_none,
+        "mean": DGP_mean, "variance": DGP_variance, "skewness": DGP_skewness, "kurtosis": DGP_kurtosis}
 
 def _prop_dir_name(root,DGP,n,dim,u_scale):
     #path for directories in which we will store propensity fitting results
     return Path(root) / f"{DGP.__name__}_u{float(u_scale):g}_d{dim}" / f"n{n}"
 
-def _prop_paths(root, DGP, n, *, dim, u_scale, x_method, mx_method, a_x_rate, a_mx_rate):
+def fold_labels(n, n_folds):
+    """Fold label of each of the 2n points for n_folds > 2: interleaved, so every fold is spread over both halves."""
+    return np.arange(2 * n) % n_folds
+
+def _prop_paths(root, DGP, n, *, dim, u_scale, x_method, mx_method, a_x_rate, a_mx_rate, n_folds=2):
     """Cache file names for propensity fitting results.
     
     Returns dictionary with key -> (path, method, n_fit, kind, use_m).
 
     'cf' means crossfit, 'full' means learn and predict on the same data, and 'use_m' is whether the model's features include M (features (X, M)) or not (features X)
+    With n_folds > 2 there are only the two crossfit models, in files of their own.
     """
+    if not 2 <= n_folds <= 2 * n:
+        raise ValueError("n_folds must be between 2 and 2n")
     d = _prop_dir_name(root, DGP, n, dim, u_scale)
+    if n_folds > 2:
+        n_tr = 2 * n - -(-2 * n // n_folds)     # points outside the largest fold, so that every fold has this many
+        n_ax, n_amx = round(n_tr ** a_x_rate), round(n_tr ** a_mx_rate)
+        return {
+            "a_x":  (d / f"a_x_cf{n_folds}__{x_method}__fit{n_ax}.npy",x_method,n_ax,"cf",False),
+            "a_mx": (d / f"a_mx_cf{n_folds}__{mx_method}__fit{n_amx}.npy",mx_method,n_amx,"cf",True),
+        }
     n_ax = round(n ** a_x_rate)
     n_amx = round(n ** a_mx_rate)
     n_ax_full = round((2 * n) ** a_x_rate)
@@ -106,7 +127,7 @@ def _generate(DGP, n, seeds, dim, u_scale):
         data[s] = (np.asarray(A), np.asarray(M), np.asarray(X))
     return data
 
-def _fit_seed(A, M, X, n, jobs):
+def _fit_seed(A, M, X, n, jobs, n_folds=2):
     """Fit every model for a particular seed.
 
     jobs: {key: (method, n_fit, kind, use_m)}
@@ -117,6 +138,13 @@ def _fit_seed(A, M, X, n, jobs):
         F = np.concatenate((X, M), axis=1) if use_m else X 
         if kind == "full":
             res[key] = _fit_predict(A, F, F, n_fit, method)
+        elif n_folds > 2:
+            folds = fold_labels(n, n_folds)
+            out = np.empty((2 * n, 2))
+            for k in range(n_folds):
+                held_out = folds == k
+                out[held_out] = _fit_predict(A[~held_out], F[~held_out], F[held_out], n_fit, method)
+            res[key] = out
         else:
             res[key] = np.stack([_fit_predict(A[tr], F[tr], F[te], n_fit, method),
                                  _fit_predict(A[te], F[te], F[tr], n_fit, method)])
@@ -124,12 +152,15 @@ def _fit_seed(A, M, X, n, jobs):
 
 def save_propensities(DGP, n, seeds, *, root="propensities", dim=1, u_scale=0.,
                       x_method="reggbm", mx_method="reggbm",
-                      a_x_rate=1., a_mx_rate=1., overwrite=False, n_jobs=-1):
+                      a_x_rate=1., a_mx_rate=1., overwrite=False, n_jobs=-1, n_folds=2):
     """Make sure every propensity model is cached and current for `seeds`.
 
     Only seeds that are missing or stale are fitted; they are merged into the existing
     file, so seeds cached earlier but not requested now are kept. overwrite=True refits
     the requested seeds (other cached seeds are still kept).
+
+    n_folds > 2 caches K-fold out-of-fold predictions for the folds fold_labels(n, n_folds).
+    They are stored next to the two-fold files, which are not touched.
 
     Fits run in parallel over seeds (n_jobs worker processes, -1 = all cores), with
     sklearn's own parallelism off inside each fit. Data generation, checksums and
@@ -140,7 +171,7 @@ def save_propensities(DGP, n, seeds, *, root="propensities", dim=1, u_scale=0.,
 
     #key -> (path, method, n_fit, kind, use_m)
     paths = _prop_paths(root, DGP, n, dim=dim, u_scale=u_scale, x_method=x_method,
-                        mx_method=mx_method, a_x_rate=a_x_rate, a_mx_rate=a_mx_rate)
+                        mx_method=mx_method, a_x_rate=a_x_rate, a_mx_rate=a_mx_rate, n_folds=n_folds)
 
     #key -> (A,M,X)
     data = _generate(DGP, n, seeds, dim, u_scale)
@@ -162,7 +193,7 @@ def save_propensities(DGP, n, seeds, *, root="propensities", dim=1, u_scale=0.,
     seed_jobs = {s: {k: paths[k][1:] for k in todo if s in todo[k]} for s in seeds}
     seed_jobs = {s: j for s, j in seed_jobs.items() if j}
     results = Parallel(n_jobs=n_jobs)(
-        delayed(_fit_seed)(*data[s], n, j) for s, j in seed_jobs.items())
+        delayed(_fit_seed)(*data[s], n, j, n_folds) for s, j in seed_jobs.items())
     fitted = dict(zip(seed_jobs, results))
 
     _prop_dir_name(root, DGP, n, dim, u_scale).mkdir(parents=True, exist_ok=True)
@@ -177,21 +208,24 @@ def save_propensities(DGP, n, seeds, *, root="propensities", dim=1, u_scale=0.,
                 "inputs": "A,X,M" if use_m else "A,X",
                 "fit_version": fit_version,
                 "DGP": DGP.__name__, "n": n, "dim": dim, "u_scale": u_scale,
-                "method": method, "n_fit": n_fit, "kind": kind}
+                "method": method, "n_fit": n_fit, "kind": kind, "n_folds": n_folds}
         _atomic_save(path, np.stack([rows[s][0] for s in all_seeds]), meta)
     return paths
     
 def load_propensities(DGP, n:int, seeds:list, *, root="propensities", dim=1, u_scale=0.,
                       x_method="reggbm", mx_method="reggbm",
-                      a_x_rate=1., a_mx_rate=1.):
+                      a_x_rate=1., a_mx_rate=1., n_folds=2):
     """Load cached propensities as JAX arrays, rows ordered as `seeds`.
-    For S=len(seeds), returns {'a_x': (S, 2, n, 2), 'a_mx': (S, 2, n, 2), 'a_x_full': (S, 2n, 2)}.
+    For S=len(seeds), returns
+        n_folds=2 : {'a_x': (S, 2, n, 2), 'a_mx': (S, 2, n, 2), 'a_x_full': (S, 2n, 2), 'folds': None}
+        n_folds>2 : {'a_x': (S, 2n, 2), 'a_mx': (S, 2n, 2), 'folds': (2n,) numpy array of fold labels}
+    In both cases KTE_KRR and KTE_nystrom take out['a_x'][i], out['a_mx'][i], folds=out['folds'].
     Enable jax_enable_x64 first, or jnp.asarray downcasts to float32.
     """
     seeds = [int(s) for s in seeds]
     paths = _prop_paths(root, DGP, n, dim=dim, u_scale=u_scale, x_method=x_method,
-                        mx_method=mx_method, a_x_rate=a_x_rate, a_mx_rate=a_mx_rate)
-    out = {}
+                        mx_method=mx_method, a_x_rate=a_x_rate, a_mx_rate=a_mx_rate, n_folds=n_folds)
+    out = {"folds": fold_labels(n, n_folds) if n_folds > 2 else None}
     for key, (path, *_) in paths.items():
         meta = json.loads(_meta_path(path).read_text())
         pos = {s: i for i, s in enumerate(meta["seeds"])}
@@ -204,19 +238,31 @@ def load_propensities(DGP, n:int, seeds:list, *, root="propensities", dim=1, u_s
     
 def parse_args():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--DGP", type=str, help="Data Generating Process (binary or univariate)")
+    parser.add_argument("--DGP", type=str, choices=list(DGPS), required=True, help="Data Generating Process")
     parser.add_argument("--n_list", type=int, nargs="+", default=[500,1000,2000,4000], help="sample sizes n")
     parser.add_argument("--n_seeds", type=int, default=200, help="number of seeds to run")
     parser.add_argument("--dims", type=int, nargs="+", default=[1], help="dimensionalities of DGP to run")
     parser.add_argument("--u_scales", type=float, nargs="+", default=[0.], help="u_scales of DGP to run")
+    parser.add_argument("--effects", type=float, nargs="+", default=None,
+                        help="effect sizes to run, each cached as DGP_variant(DGP, effect=...); omit for the DGP's default effect")
     parser.add_argument("--x_method", type=str, default='reggbm', help="propensity estimation method for p(a|x)")
     parser.add_argument("--mx_method", type=str, default='reggbm', help="propensity estimation method for p(a|m,x)")
     parser.add_argument("--a_x_rate", type=float, default=1, help="use n^(a_x_rate) data points to fit p(a|x)")
     parser.add_argument("--a_mx_rate", type=float, default=1, help="use n^(a_mx_rate) data points to fit p(a|m,x)")
+    parser.add_argument("--n_folds", type=int, default=2, help="number of crossfitting folds")
     parser.add_argument("--n_jobs", type=int, default=8, help="number of jobs to run")
     parser.add_argument("--overwrite", action="store_true",
                     help="refit and overwrite cached propensities for the requested seeds")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.effects is not None:
+        if "effect" not in inspect.signature(DGPS[args.DGP]).parameters:
+            parser.error(f"--effects: DGP {args.DGP} has no effect size")
+        for effect in args.effects:
+            try:
+                DGPS[args.DGP](2, effect=effect)     #fail now rather than after hours of fitting
+            except ValueError as e:
+                parser.error(f"--effects {effect:g}: {e}")
+    return args
     
 def main():
     jax.config.update('jax_enable_x64', True)
@@ -225,23 +271,21 @@ def main():
     seeds = range(args.n_seeds)
     dims_list = args.dims
     u_scale_list = args.u_scales
-    if args.DGP == 'univariate':
-        DGP=DGP_univariate
-    elif args.DGP == 'binary':
-        DGP=DGP_binary
-    else:
-        raise ValueError("DGP must be 'univariate' or 'binary'")
+    DGP = DGPS[args.DGP]
+    DGP_list = [DGP] if args.effects is None else [DGP_variant(DGP, effect=e) for e in args.effects]
 
     path_list=[]
-    for n in n_list:
-        for dim in dims_list:
-            for u_scale in u_scale_list:
-                path_list.append(save_propensities(DGP, n, seeds, 
-                                                   dim=dim, u_scale=u_scale,
-                                                   x_method=args.x_method, mx_method=args.mx_method,
-                                                   a_x_rate=args.a_x_rate, a_mx_rate=args.a_mx_rate, 
-                                                   overwrite=args.overwrite, n_jobs=args.n_jobs)
-                                )
+    for DGP in DGP_list:
+        for n in n_list:
+            for dim in dims_list:
+                for u_scale in u_scale_list:
+                    path_list.append(save_propensities(DGP, n, seeds, 
+                                                       dim=dim, u_scale=u_scale,
+                                                       x_method=args.x_method, mx_method=args.mx_method,
+                                                       a_x_rate=args.a_x_rate, a_mx_rate=args.a_mx_rate, 
+                                                       overwrite=args.overwrite, n_jobs=args.n_jobs,
+                                                       n_folds=args.n_folds)
+                                    )
     return path_list
 
 
