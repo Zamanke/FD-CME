@@ -90,6 +90,7 @@ def DGP_variant(DGP, **kwargs):
     def variant(n, **kw):
         return DGP(n, **{**kwargs, **kw})
     variant.__name__=DGP.__name__+"".join(f"_{k}{v:g}" for k,v in sorted(kwargs.items()))
+    variant.DGP,variant.fixed=DGP,kwargs
     return variant
 
 

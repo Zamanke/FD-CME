@@ -1,7 +1,7 @@
 import jax
 import jax.numpy as jnp
 
-from DGPs import DGP_univariate, DGP_high_dim_X, DGP_high_dim_M, DGP_high_dim_MX, DGP_high_dim_Y, DGP_binary
+from DGPs import DGP_univariate, DGP_high_dim_X, DGP_high_dim_M, DGP_high_dim_MX, DGP_high_dim_Y, DGP_binary, DGP_mean, DGP_variant
 from utils import Array,Scalar
 from KRR_utils import learn_hyperparams
 from embeddings import MMD, MMD_pi, MMD_os, MoG_MMD, MoG_MMD_pi, MoG_MMD_os, one_step_weights_KRR, plugin_weights_KRR
@@ -11,9 +11,20 @@ import json
 import os
 from pathlib import Path
 import argparse
+import inspect
 from kernels import gaussian_kernel
 
-def analytic_DGP_quantities(DGP_name, u_scale):
+def _mean_shift_effect(DGP):
+    """effect size of DGP_mean or DGP_variant(DGP_mean, effect=...), or None for any other DGP"""
+    if DGP is DGP_mean:
+        return inspect.signature(DGP_mean).parameters["effect"].default
+    if getattr(DGP, "DGP", None) is DGP_mean and set(DGP.fixed) == {"effect"}:
+        return DGP.fixed["effect"]
+    return None
+
+def analytic_DGP_quantities(DGP_name, u_scale, effect=None, treatment=1):
+    """means, variances and probabilities of the Gaussian mixture that Y(treatment) follows.
+    effect is the mean shift, for DGP_mean and its variants only (treatment is ignored for the other DGPs)"""
     if DGP_name == 'DGP_binary':
         means = jnp.array([0.,1.,2.])
         variances = (u_scale**2+1)*jnp.ones((3,))
@@ -24,6 +35,15 @@ def analytic_DGP_quantities(DGP_name, u_scale):
         means = jnp.array([3.,])
         variances = (u_scale**2+6)*jnp.ones([1,])
         probs = jnp.ones([1,])
+
+    elif effect is not None:
+        #DGP_mean: Y(a0) = effect*a0 + X + N(0,1) + 0.5*N(0,1), whatever u_scale is
+        means = jnp.array([effect*treatment,], dtype=float)
+        variances = 2.25*jnp.ones([1,])
+        probs = jnp.ones([1,])
+
+    else:
+        raise ValueError(f"no analytic ground truth for {DGP_name}")
 
     return means, variances, probs
 
@@ -151,8 +171,8 @@ def run_convergence_sweep(DGP, n_list, seeds, *, params, dim=1, treatment=1, u_s
     checkpoint: make the job preemptible, to run on low-priority queues
     """
 
-    if analytic and DGP.__name__ not in ("DGP_binary", "DGP_univariate"):
-        raise Exception("Analytic ground truth only works for binary or univariate DGP.")
+    if analytic and DGP.__name__ not in ("DGP_binary", "DGP_univariate") and _mean_shift_effect(DGP) is None:
+        raise Exception("Analytic ground truth only works for binary, univariate or mean-shift DGP.")
 
     if min_n is None:
         min_n = min(n_list)
@@ -166,7 +186,7 @@ def run_convergence_sweep(DGP, n_list, seeds, *, params, dim=1, treatment=1, u_s
     kA, kM, kX, kA_m, kX_m = gaussian_kernel(sigma_A), gaussian_kernel(sigma_M), gaussian_kernel(sigma_X), gaussian_kernel(sigma_A_m), gaussian_kernel(sigma_X_m)
 
     if analytic:
-        means, variances, probs = analytic_DGP_quantities(DGP.__name__, u_scale)
+        means, variances, probs = analytic_DGP_quantities(DGP.__name__, u_scale, _mean_shift_effect(DGP), treatment)
         Y_truth = None
     else:
         means = variances = probs = None
@@ -267,7 +287,9 @@ def _path(root, DGP, *, dim, exp, kw):
 
 def parse_args():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--DGP", type=str, help="Data Generating Process (binary or univariate)")
+    parser.add_argument("--DGP", type=str, help="Data Generating Process (binary, univariate or mean)")
+    parser.add_argument("--effect", type=float, default=None,
+                        help="mean shift for --DGP mean, cached as DGP_variant(DGP_mean, effect=...); omit for the default effect")
     parser.add_argument("--n_list", type=int, nargs="+", default=[500,1000,2000,4000], help="sample sizes n")
     parser.add_argument("--n_seeds", type=int, default=200, help="number of seeds to run")
     parser.add_argument("--dim", type=int, default=1, help="dimensionality of DGP to run")
@@ -295,8 +317,12 @@ def main():
         DGP=DGP_univariate
     elif args.DGP == 'binary':
         DGP=DGP_binary
+    elif args.DGP == 'mean':
+        DGP=DGP_mean if args.effect is None else DGP_variant(DGP_mean, effect=args.effect)
     else:
-        raise ValueError("DGP must be 'univariate' or 'binary'")
+        raise ValueError("DGP must be 'univariate', 'binary' or 'mean'")
+    if args.effect is not None and args.DGP != 'mean':
+        raise ValueError("--effect only applies to --DGP mean")
 
     rows=[]
     exp = args.exp
@@ -366,4 +392,3 @@ def main():
 
 if __name__=="__main__":
     main()
-    
