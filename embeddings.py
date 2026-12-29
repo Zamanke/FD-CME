@@ -4,7 +4,7 @@ import numpy as np
 from propensities import estimate_propensity
 from kernels import gaussian_kernel
 from utils import Array,Scalar
-from KRR_utils import KRR,ard_median_heuristic,iso_median_heuristic,optimise,optimise_lambda, learn_hyperparams
+from KRR_utils import ard_median_heuristic,iso_median_heuristic, learn_hyperparams
 from jax import vmap
 from functools import partial
 
