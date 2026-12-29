@@ -2,6 +2,8 @@ import hashlib
 import inspect
 import json
 import os
+import sys
+import warnings
 from pathlib import Path
 
 import jax.numpy as jnp
@@ -16,26 +18,36 @@ from joblib import Parallel, delayed
 from DGPs import (DGP_univariate, DGP_binary, DGP_null_AM, DGP_null_MY, DGP_null_none,
                   DGP_mean, DGP_variance, DGP_skewness, DGP_kurtosis, DGP_variant)
 
+#warn when a propensity model is fitted on fewer points than this: cross-validation is unreliable and can crash
+MIN_FIT = 16
+
 #DGPs available from the command line
 DGPS = {"univariate": DGP_univariate, "binary": DGP_binary,
         "null_AM": DGP_null_AM, "null_MY": DGP_null_MY, "null_none": DGP_null_none,
         "mean": DGP_mean, "variance": DGP_variance, "skewness": DGP_skewness, "kurtosis": DGP_kurtosis}
 
+def has_effect(DGP):
+    """Whether the DGP takes an effect size that has not been fixed with DGP_variant(DGP, effect=...)"""
+    return "effect" in inspect.signature(DGP).parameters
+
 def _prop_dir_name(root,DGP,n,dim,u_scale):
     #path for directories in which we will store propensity fitting results
+    if has_effect(DGP):
+        raise ValueError(f"{DGP.__name__} needs an effect size, which is part of the file names: use DGP_variant({DGP.__name__}, effect=...)")
     return Path(root) / f"{DGP.__name__}_u{float(u_scale):g}_d{dim}" / f"n{n}"
 
 def fold_labels(n, n_folds):
     """Fold label of each of the 2n points for n_folds > 2: interleaved, so every fold is spread over both halves."""
     return np.arange(2 * n) % n_folds
 
-def _prop_paths(root, DGP, n, *, dim, u_scale, x_method, mx_method, a_x_rate, a_mx_rate, n_folds=2):
+def _prop_paths(root, DGP, n, *, dim, u_scale, x_method, mx_method, a_x_rate, a_mx_rate, n_folds=2, full=True):
     """Cache file names for propensity fitting results.
     
     Returns dictionary with key -> (path, method, n_fit, kind, use_m).
 
     'cf' means crossfit, 'full' means learn and predict on the same data, and 'use_m' is whether the model's features include M (features (X, M)) or not (features X)
     With n_folds > 2 there are only the two crossfit models, in files of their own.
+    full=False leaves out 'a_x_full', which only the plug-in estimator needs.
     """
     if not 2 <= n_folds <= 2 * n:
         raise ValueError("n_folds must be between 2 and 2n")
@@ -50,11 +62,14 @@ def _prop_paths(root, DGP, n, *, dim, u_scale, x_method, mx_method, a_x_rate, a_
     n_ax = round(n ** a_x_rate)
     n_amx = round(n ** a_mx_rate)
     n_ax_full = round((2 * n) ** a_x_rate)
-    return {
+    paths = {
         "a_x":      (d / f"a_x_cf__{x_method}__fit{n_ax}.npy",x_method,n_ax,"cf",False),
         "a_mx":     (d / f"a_mx_cf__{mx_method}__fit{n_amx}.npy",mx_method,n_amx,"cf",True),
         "a_x_full": (d / f"a_x_full__{x_method}__fit{n_ax_full}.npy",x_method,n_ax_full, "full", False),
     }
+    if not full:
+        del paths["a_x_full"]
+    return paths
     
 def data_checksum(*arrays):
     """Fingerprint of the arrays a propensity model is fitted on (dtype and shape included)."""
@@ -117,6 +132,9 @@ def _atomic_save(path, arr, meta):
 
 def _fit_predict(A, F, F_eval, n_fit, method, n_jobs=1):
     #fit the propensity model on A and F, and predict on F_eval
+    #a classifier needs 2 points of each class, which very small fits can lack. NaN marks these, so that the other seeds go on
+    if min((A[:n_fit] == 0).sum(), (A[:n_fit] == 1).sum()) < 2:
+        return np.full((len(F_eval), 2), np.nan)
     return estimate_propensity(A[:n_fit], F[:n_fit], method=method, jobs=n_jobs).predict_proba(F_eval)
 
 def _generate(DGP, n, seeds, dim, u_scale):
@@ -152,7 +170,7 @@ def _fit_seed(A, M, X, n, jobs, n_folds=2):
 
 def save_propensities(DGP, n, seeds, *, root="propensities", dim=1, u_scale=0.,
                       x_method="reggbm", mx_method="reggbm",
-                      a_x_rate=1., a_mx_rate=1., overwrite=False, n_jobs=-1, n_folds=2):
+                      a_x_rate=1., a_mx_rate=1., overwrite=False, n_jobs=-1, n_folds=2, full=True):
     """Make sure every propensity model is cached and current for `seeds`.
 
     Only seeds that are missing or stale are fitted; they are merged into the existing
@@ -161,6 +179,7 @@ def save_propensities(DGP, n, seeds, *, root="propensities", dim=1, u_scale=0.,
 
     n_folds > 2 caches K-fold out-of-fold predictions for the folds fold_labels(n, n_folds).
     They are stored next to the two-fold files, which are not touched.
+    full=False skips 'a_x_full', which the KTE does not use.
 
     Fits run in parallel over seeds (n_jobs worker processes, -1 = all cores), with
     sklearn's own parallelism off inside each fit. Data generation, checksums and
@@ -171,7 +190,7 @@ def save_propensities(DGP, n, seeds, *, root="propensities", dim=1, u_scale=0.,
 
     #key -> (path, method, n_fit, kind, use_m)
     paths = _prop_paths(root, DGP, n, dim=dim, u_scale=u_scale, x_method=x_method,
-                        mx_method=mx_method, a_x_rate=a_x_rate, a_mx_rate=a_mx_rate, n_folds=n_folds)
+                        mx_method=mx_method, a_x_rate=a_x_rate, a_mx_rate=a_mx_rate, n_folds=n_folds, full=full)
 
     #key -> (A,M,X)
     data = _generate(DGP, n, seeds, dim, u_scale)
@@ -188,6 +207,12 @@ def save_propensities(DGP, n, seeds, *, root="propensities", dim=1, u_scale=0.,
     todo = {k: s for k, s in todo.items() if s}
     if not todo:
         return paths
+
+    for key in todo:
+        path, method, n_fit, *_ = paths[key]
+        if n_fit < MIN_FIT:
+            warnings.warn(f"{DGP.__name__}, n={n}: fitting {key} ({method}) on only {n_fit} points, which is unreliable and "
+                          f"can crash. Use at least {MIN_FIT}, with a larger n or rate")
 
     #seed -> {key: (method, n_fit, kind, use_m)}: only the models that seed needs
     seed_jobs = {s: {k: paths[k][1:] for k in todo if s in todo[k]} for s in seeds}
@@ -214,17 +239,17 @@ def save_propensities(DGP, n, seeds, *, root="propensities", dim=1, u_scale=0.,
     
 def load_propensities(DGP, n:int, seeds:list, *, root="propensities", dim=1, u_scale=0.,
                       x_method="reggbm", mx_method="reggbm",
-                      a_x_rate=1., a_mx_rate=1., n_folds=2):
+                      a_x_rate=1., a_mx_rate=1., n_folds=2, full=True):
     """Load cached propensities as JAX arrays, rows ordered as `seeds`.
     For S=len(seeds), returns
         n_folds=2 : {'a_x': (S, 2, n, 2), 'a_mx': (S, 2, n, 2), 'a_x_full': (S, 2n, 2), 'folds': None}
         n_folds>2 : {'a_x': (S, 2n, 2), 'a_mx': (S, 2n, 2), 'folds': (2n,) numpy array of fold labels}
-    In both cases KTE_KRR and KTE_nystrom take out['a_x'][i], out['a_mx'][i], folds=out['folds'].
+    without 'a_x_full' if full=False. In both cases KTE_KRR and KTE_nystrom take out['a_x'][i], out['a_mx'][i], folds=out['folds'].
     Enable jax_enable_x64 first, or jnp.asarray downcasts to float32.
     """
     seeds = [int(s) for s in seeds]
     paths = _prop_paths(root, DGP, n, dim=dim, u_scale=u_scale, x_method=x_method,
-                        mx_method=mx_method, a_x_rate=a_x_rate, a_mx_rate=a_mx_rate, n_folds=n_folds)
+                        mx_method=mx_method, a_x_rate=a_x_rate, a_mx_rate=a_mx_rate, n_folds=n_folds, full=full)
     out = {"folds": fold_labels(n, n_folds) if n_folds > 2 else None}
     for key, (path, *_) in paths.items():
         meta = json.loads(_meta_path(path).read_text())
@@ -236,6 +261,60 @@ def load_propensities(DGP, n:int, seeds:list, *, root="propensities", dim=1, u_s
         out[key] = jnp.asarray(np.load(path, mmap_mode="r")[idx])   # reads only the requested rows
     return out
     
+def cached_checksums(DGP, n, **prop_kw):
+    """What is cached and current: {key: (use_m, {seed: checksum of the data that the model was fitted on})}.
+    prop_kw: the arguments of _prop_paths. Models fitted by different code are left out, as save_propensities would refit them"""
+    out = {}
+    for key, (path, *_, use_m) in _prop_paths(n=n, DGP=DGP, **prop_kw).items():
+        sums = {}
+        if path.exists() and _meta_path(path).exists():
+            meta = json.loads(_meta_path(path).read_text())
+            if meta.get("fit_version") == _fit_version():
+                sums = {int(s): h for s, h in meta["checksums"].items()}
+        out[key] = (use_m, sums)
+    return out
+
+def check_same_data(cached, DGP, n, seed, A, M, X):
+    """Raise an error if the propensities in cached (from cached_checksums) were fitted on data other than A, M, X"""
+    now = _data_checksums({seed: tuple(np.asarray(d) for d in (A, M, X))})
+    if any(sums[seed] != now[use_m][seed] for use_m, sums in cached.values()):
+        raise RuntimeError(f"{DGP.__name__}, n={n}, seed={seed}: the cached propensities were fitted on different data. "
+                           "Run cache_propensities.py again, which refits only what has changed")
+
+def _missing_propensities(configs, n_list, n_seeds, u_scales, prop_rates, *, x_method, mx_method, root="propensities",
+                          dim=1, n_folds=2, full=True):
+    """Commands that cache whichever propensities are missing for seeds 0,...,n_seeds-1.
+
+    configs    : list of (name in DGPS, effect size or None)
+    prop_rates : list of (a_x_rate, a_mx_rate)
+    """
+    missing = {}        # (name, a_x_rate, a_mx_rate) -> the values of n, u_scale and effect to run
+    for name, effect in configs:
+        DGP = DGPS[name] if effect is None else DGP_variant(DGPS[name], effect=effect)
+        for a_x_rate, a_mx_rate in prop_rates:
+            for u_scale in u_scales:
+                for n in n_list:
+                    cached = cached_checksums(DGP, n, root=root, dim=dim, u_scale=u_scale, x_method=x_method, mx_method=mx_method,
+                                              a_x_rate=a_x_rate, a_mx_rate=a_mx_rate, n_folds=n_folds, full=full)
+                    if not all(set(range(n_seeds)) <= set(sums) for _, sums in cached.values()):
+                        sets = missing.setdefault((name, a_x_rate, a_mx_rate), (set(), set(), set()))
+                        for values, v in zip(sets, (n, u_scale, effect)):
+                            values.add(v)
+
+    join = lambda values: " ".join(str(v) for v in sorted(values))
+    return [f"sbatch cache_prop.sh --DGP {name}" + (f" --effects {join(effects)}" if None not in effects else "")
+            + f" --n_list {join(ns)} --n_seeds {n_seeds} --dims {dim} --u_scales {join(us)}"
+            + f" --x_method {x_method} --mx_method {mx_method} --a_x_rate {a_x_rate} --a_mx_rate {a_mx_rate}"
+            + f" --n_folds {n_folds}" + ("" if full else " --no_full")
+            for (name, a_x_rate, a_mx_rate), (ns, us, effects) in missing.items()]
+
+def require_propensities(*args, **kw):
+    """Stop with the commands that cache them if any propensities are missing (see _missing_propensities for the arguments)"""
+    commands = _missing_propensities(*args, **kw)
+    if commands:
+        sys.exit("Some propensities are not cached. Run these first; commands for the same DGP one after the other, as they can "
+                 "write to the same files:\n" + "\n".join(commands))
+
 def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--DGP", type=str, choices=list(DGPS), required=True, help="Data Generating Process")
@@ -244,18 +323,22 @@ def parse_args():
     parser.add_argument("--dims", type=int, nargs="+", default=[1], help="dimensionalities of DGP to run")
     parser.add_argument("--u_scales", type=float, nargs="+", default=[0.], help="u_scales of DGP to run")
     parser.add_argument("--effects", type=float, nargs="+", default=None,
-                        help="effect sizes to run, each cached as DGP_variant(DGP, effect=...); omit for the DGP's default effect")
+                        help="effect sizes to run, each cached as DGP_variant(DGP, effect=...). Required for the DGPs that have an effect size")
     parser.add_argument("--x_method", type=str, default='reggbm', help="propensity estimation method for p(a|x)")
     parser.add_argument("--mx_method", type=str, default='reggbm', help="propensity estimation method for p(a|m,x)")
     parser.add_argument("--a_x_rate", type=float, default=1, help="use n^(a_x_rate) data points to fit p(a|x)")
     parser.add_argument("--a_mx_rate", type=float, default=1, help="use n^(a_mx_rate) data points to fit p(a|m,x)")
     parser.add_argument("--n_folds", type=int, default=2, help="number of crossfitting folds")
     parser.add_argument("--n_jobs", type=int, default=8, help="number of jobs to run")
+    parser.add_argument("--no_full", action="store_true",
+                    help="skip the model fitted on the full data, which the KTE experiments do not need")
     parser.add_argument("--overwrite", action="store_true",
                     help="refit and overwrite cached propensities for the requested seeds")
     args = parser.parse_args()
+    if args.effects is None and has_effect(DGPS[args.DGP]):
+        parser.error(f"--effects is required for DGP {args.DGP}")
     if args.effects is not None:
-        if "effect" not in inspect.signature(DGPS[args.DGP]).parameters:
+        if not has_effect(DGPS[args.DGP]):
             parser.error(f"--effects: DGP {args.DGP} has no effect size")
         for effect in args.effects:
             try:
@@ -284,7 +367,7 @@ def main():
                                                        x_method=args.x_method, mx_method=args.mx_method,
                                                        a_x_rate=args.a_x_rate, a_mx_rate=args.a_mx_rate, 
                                                        overwrite=args.overwrite, n_jobs=args.n_jobs,
-                                                       n_folds=args.n_folds)
+                                                       n_folds=args.n_folds, full=not args.no_full)
                                     )
     return path_list
 

@@ -4,11 +4,13 @@ import jax.numpy as jnp
 from DGPs import DGP_univariate, DGP_high_dim_X, DGP_high_dim_M, DGP_high_dim_MX, DGP_high_dim_Y, DGP_binary, DGP_mean, DGP_variant
 from utils import Array,Scalar
 from KRR_utils import learn_hyperparams
-from embeddings import MMD, MMD_pi, MMD_os, MoG_MMD, MoG_MMD_pi, MoG_MMD_os, one_step_weights_KRR, plugin_weights_KRR
-from cache_propensities import load_propensities, save_propensities
+from embeddings import MMD, MMD_pi, MMD_os, MoG_MMD, MoG_MMD_pi, MoG_MMD_os, one_step_weights_KRR, plugin_weights_KRR, one_step_weights_nystrom, plugin_weights_nystrom, sample_landmarks
+from cache_propensities import DGPS, has_effect, cached_checksums, check_same_data, load_propensities, require_propensities
 import pandas as pd
 import json
+import math
 import os
+from functools import partial
 from pathlib import Path
 import argparse
 import inspect
@@ -126,30 +128,41 @@ def _scaled_lambda(lam, n_tr, rate, min_n):
     return (n_tr / min_n) ** (1 - rate) * lam
 
 def _single_loop(data, *, n, a0, kA, kM, kX, kA_m, kX_m, lambda_os, lambda_pi, clip, crossfit, analytic,
-              means, variances, probs, Y_truth):
-    """data: {'A','M','X','Y': (2n, d), 'p_ax','p_amx': (2, n, 2), 'p_full': (2n, 2)} for one seed."""
+              means, variances, probs, Y_truth, n_landmarks=None, seed=0):
+    """data: {'A','M','X','Y': (2n, d), 'p_ax','p_amx': (2, n, 2), 'p_full': (2n, 2)} for one seed.
+    n_landmarks: use projected Nystrom regressions with this many landmarks, drawn using seed. None for exact KRR"""
     
     A, M, X, Y = data["A"], data["M"], data["X"], data["Y"]
 
     #train and test indices
     tr, te = slice(0, n), slice(n, 2 * n)
 
+    #weights for each of the two folds, and for the plug-in on all 2n points
+    if n_landmarks is None:
+        fold_1 = fold_2 = _one_step_weights
+        plugin_weights = _plugin_weights
+    else:
+        keys = jax.random.split(jax.random.fold_in(jax.random.key(seed), 1), 3)
+        fold_1 = partial(one_step_weights_nystrom, landmarks=sample_landmarks(keys[0], n, n_landmarks))
+        fold_2 = partial(one_step_weights_nystrom, landmarks=sample_landmarks(keys[1], n, n_landmarks))
+        plugin_weights = partial(plugin_weights_nystrom, landmarks=sample_landmarks(keys[2], 2 * n, n_landmarks))
+
     #clip the propensities
     p_ax, p_amx = _clip(data["p_ax"], clip), _clip(data["p_amx"], clip)
     one_step_kw = dict(kA=kA, kM=kM, kX=kX, kA_m=kA_m, kX_m=kX_m, lambda_m=lambda_os[0], lambda_y=lambda_os[1], a0=a0)
 
     # fold 1: nuisances fitted on tr, evaluated on te
-    dr_1, EIF_1 = _one_step_weights(A[tr], M[tr], X[tr], A[te], M[te], X[te],
-                                   p_ax[0], p_amx[0], **one_step_kw)
+    dr_1, EIF_1 = fold_1(A[tr], M[tr], X[tr], A[te], M[te], X[te],
+                         p_ax[0], p_amx[0], **one_step_kw)
     if crossfit:
         # fold 2: nuisances fitted on te, evaluated on tr
-        dr_2, EIF_2 = _one_step_weights(A[te], M[te], X[te], A[tr], M[tr], X[tr],
-                                       p_ax[1], p_amx[1], **one_step_kw)
+        dr_2, EIF_2 = fold_2(A[te], M[te], X[te], A[tr], M[tr], X[tr],
+                             p_ax[1], p_amx[1], **one_step_kw)
         w_te, w_tr = 0.5 * (dr_1 + EIF_2), 0.5 * (EIF_1 + dr_2)
     else:
         w_te, w_tr = dr_1, EIF_1
 
-    plugin = _plugin_weights(A, M, X, _clip(data["p_full"], clip), kA=kA, kM=kM, kX=kX, kA_m=kA_m, kX_m=kX_m,
+    plugin = plugin_weights(A, M, X, _clip(data["p_full"], clip), kA=kA, kM=kM, kX=kX, kA_m=kA_m, kX_m=kX_m,
                             lambda_m=lambda_pi[0], lambda_y=lambda_pi[1], a0=a0)
 
     if analytic:
@@ -160,14 +173,18 @@ def _single_loop(data, *, n, a0, kA, kM, kX, kA_m, kX_m, lambda_os, lambda_pi, c
         div_pi = jnp.sqrt(_mmd_pi(Y, Y_truth, plugin))
     return {"dr": div_dr, "pi": div_pi}
 
-def run_convergence_sweep(DGP, n_list, seeds, *, params, dim=1, treatment=1, u_scale=0.,
+def run_convergence_sweep(DGP, n_list, seeds, *, params, checkpoint, dim=1, treatment=1, u_scale=0.,
                           x_method="reggbm", mx_method="reggbm",
                           y_rate=1, m_rate=1, min_n=None, a_x_rate=1, a_mx_rate=1,
                           analytic=False, true_data=None, crossfit=True,
                           clip_propensities=1e-5,
-                          cache_root="propensities", n_jobs=-1, checkpoint=None):
-    """Run every (n, seed) and return one result row for each.
+                          cache_root="propensities",
+                          estimators=("KRR",), n_landmarks=None):
+    """Run every (n, seed, estimator) and return one result row for each.
 
+    The propensities must have been cached by cache_propensities.py.
+    estimators: "KRR" and/or "nystrom"
+    n_landmarks: {n: number of landmarks} for nystrom; None for the default of landmark_sizes
     checkpoint: make the job preemptible, to run on low-priority queues
     """
 
@@ -176,6 +193,7 @@ def run_convergence_sweep(DGP, n_list, seeds, *, params, dim=1, treatment=1, u_s
 
     if min_n is None:
         min_n = min(n_list)
+    n_landmarks = n_landmarks or landmark_sizes(n_list)
 
     seeds = [int(s) for s in seeds]
 
@@ -198,39 +216,35 @@ def run_convergence_sweep(DGP, n_list, seeds, *, params, dim=1, treatment=1, u_s
                     a_x_rate=a_x_rate, a_mx_rate=a_mx_rate)
     rows = []
     for n in n_list:
-        settings = {s: {"n": n, "seed": s, "DGP": DGP.__name__, "dim": dim,
+        settings = {(s, e): {"n": n, "seed": s, "DGP": DGP.__name__, "dim": dim,
                         "subsample": None, "a0": treatment, "u_scale": u_scale,
                         "x_method": x_method, "mx_method": mx_method,
                         "tabular_m": False, "tabular_y": False,
                         "y_rate": y_rate, "m_rate": m_rate, "min_n": min_n,
                         "a_x_rate": a_x_rate, "a_mx_rate": a_mx_rate,
                         "analytic": analytic, "crossfit": crossfit,
-                        "clip_propensities": clip_propensities} for s in seeds}
-        done = {}
-        if checkpoint is not None:
-            #dictionary with row if the seed has been done and None if it hasn't
-            done = {s: checkpoint.get(settings[s]) for s in seeds}
+                        "clip_propensities": clip_propensities,
+                        "estimator": e, "n_landmarks": n_landmarks[n] if e == "nystrom" else None}
+                    for e in estimators for s in seeds}
+        #only include the (seed, estimator) pairs that have been done (no None's)
+        done = {key: checkpoint.get(settings[key]) for key in settings}
+        done = {key: row for key, row in done.items() if row is not None}
 
-            #only include seeds that have been done (no None's)
-            done = {s: row for s, row in done.items() if row is not None}
-
-        #seeds to do are ones that are not done
-        todo = [s for s in seeds if s not in done]
+        #seeds to do are ones that are not done for every estimator
+        todo = [s for s in seeds if any((s, e) not in done for e in estimators)]
 
         if todo:
-            #Generate data on the CPU even when a GPU is available: the propensity cache compares
-            #exact bytes, and a GPU can round differently, which would trigger a full refit.
-            with jax.default_device(jax.devices("cpu")[0]):
-                #will calculate and save propensities if they are not already cached, to guarantee they can be loaded
-                save_propensities(DGP, n, todo, root=cache_root, n_jobs=n_jobs, **cache_kw)
-
-            #load existing propensities
+            #load the cached propensities, and the checksums of the data they were fitted on
             props = load_propensities(DGP, n, todo, root=cache_root, **cache_kw)
+            cached = cached_checksums(DGP, n, root=cache_root, **cache_kw)
 
         for i, s in enumerate(todo):
+            #Generate data on the CPU even when a GPU is available: the checksums compare
+            #exact bytes, and a GPU can round differently
             with jax.default_device(jax.devices("cpu")[0]):
                 #same draws as the cache
                 data = DGP(2 * n, seed=s, dim=dim, u_scale=u_scale)   
+            check_same_data(cached, DGP, n, s, *data[:3])
                 
             #move to the default device (the GPU if there is one)
             xs = {k: jax.device_put(d, jax.devices()[0]) for k, d in zip("AMXY", data)}
@@ -238,30 +252,81 @@ def run_convergence_sweep(DGP, n_list, seeds, *, params, dim=1, treatment=1, u_s
             #put in the propensities as well
             xs.update(p_ax=props["a_x"][i], p_amx=props["a_mx"][i], p_full=props["a_x_full"][i])
 
-            #get a dictionary with the MMDs
-            out = _single_loop(xs, n=n, a0=treatment, kA=kA, kM=kM, kX=kX, kA_m=kA_m, kX_m=kX_m,
-                               lambda_os=(_scaled_lambda(lambda_m, n, m_rate, min_n),
-                                          _scaled_lambda(lambda_y, n, y_rate, min_n)),
-                               lambda_pi=(_scaled_lambda(lambda_m, 2*n, m_rate, 2*min_n),
-                                          _scaled_lambda(lambda_y, 2*n, y_rate, 2*min_n)),
-                               clip=clip_propensities, crossfit=crossfit, analytic=analytic,
-                               means=means, variances=variances, probs=probs, Y_truth=Y_truth)
+            for e in estimators:
+                if (s, e) in done:
+                    continue
+                #get a dictionary with the MMDs
+                out = _single_loop(xs, n=n, a0=treatment, kA=kA, kM=kM, kX=kX, kA_m=kA_m, kX_m=kX_m,
+                                   lambda_os=(_scaled_lambda(lambda_m, n, m_rate, min_n),
+                                              _scaled_lambda(lambda_y, n, y_rate, min_n)),
+                                   lambda_pi=(_scaled_lambda(lambda_m, 2*n, m_rate, 2*min_n),
+                                              _scaled_lambda(lambda_y, 2*n, y_rate, 2*min_n)),
+                                   clip=clip_propensities, crossfit=crossfit, analytic=analytic,
+                                   means=means, variances=variances, probs=probs, Y_truth=Y_truth,
+                                   n_landmarks=settings[s, e]["n_landmarks"], seed=s)
 
-            #make a row of the dictionary with all settings and results
-            row = {"dr": float(out["dr"]), "pi": float(out["pi"]), **settings[s],
-                   "device": jax.devices()[0].platform}
+                #make a row of the dictionary with all settings and results
+                row = {"dr": float(out["dr"]), "pi": float(out["pi"]), **settings[s, e],
+                       "device": jax.devices()[0].platform}
             
-            if checkpoint is not None:
                 #write the row to the checkpoint file and add it to the dictionary in checkpoints class
                 checkpoint.add(row)
 
-            #add the row to the done dictionary
-            done[s] = row
+                #add the row to the done dictionary
+                done[s, e] = row
         print(f"n={n}: {len(todo)} seeds computed, {len(seeds) - len(todo)} from checkpoint", flush=True)
 
         #this will be converted to a dataframe and saved
-        rows.extend(done[s] for s in seeds)
+        rows.extend(done[key] for key in settings)
     return rows
+
+def rate_settings(exp, KRR_rates, prop_rates):
+    """Rates to run for each experiment: the ridge penalties decay as n^(-rate) relative to well-specified ones, and the
+    propensities are fitted on n^rate points. Rate 1 is no misspecification."""
+    ones = dict(y_rate=1, m_rate=1, a_x_rate=1, a_mx_rate=1)
+    if str(exp) == "1":
+        return [{**ones, "y_rate": r, "m_rate": r} for r in KRR_rates]
+    if str(exp) == "2":
+        return [{**ones, "y_rate": r, "a_x_rate": p} for r, p in zip(KRR_rates, prop_rates)]
+    if str(exp) == "3":
+        return [{**ones, "a_x_rate": p, "a_mx_rate": p} for p in prop_rates]
+    if str(exp) == "4":
+        return [{**ones, "m_rate": r, "a_x_rate": p, "a_mx_rate": p} for r, p in zip(KRR_rates, prop_rates)]
+    return [ones]
+
+def check_rates(parser, exp, KRR_rates, prop_rates):
+    """Stop unless exactly the rates that the experiment uses are given"""
+    uses_KRR, uses_prop = str(exp) in ("1", "2", "4"), str(exp) in ("2", "3", "4")
+    for option, given, used in (("--KRR_rates", KRR_rates, uses_KRR), ("--prop_rates", prop_rates, uses_prop)):
+        if given and not used:
+            parser.error(f"--exp {exp} does not use {option}")
+        if used and not given:
+            parser.error(f"--exp {exp} requires {option}")
+    if uses_KRR and uses_prop and len(KRR_rates) != len(prop_rates):
+        parser.error(f"--exp {exp} requires --KRR_rates and --prop_rates to have the same length")
+
+def landmark_sizes(n_list, sizes=None, c=10):
+    """{n: number of landmarks}. sizes has one entry for each n in n_list, or a single one for every n; None gives c*sqrt(n)"""
+    if sizes is None:
+        return {n: math.ceil(c * math.sqrt(n)) for n in n_list}
+    if len(sizes) == 1:
+        sizes = sizes * len(n_list)
+    if len(sizes) != len(n_list):
+        raise ValueError(f"expected 1 or {len(n_list)} landmark sizes, to match --n_list, but got {len(sizes)}")
+    if min(sizes) < 1:
+        raise ValueError("landmark sizes must be at least 1")
+    return dict(zip(n_list, sizes))
+
+def check_landmarks(parser, option, n_list, sizes, nystrom):
+    """landmark_sizes, or None without nystrom. Stops if the sizes are not valid"""
+    if not nystrom:
+        if sizes:
+            parser.error(f"{option} is only used by nystrom")
+        return None
+    try:
+        return landmark_sizes(n_list, sizes)
+    except ValueError as e:
+        parser.error(f"{option}: {e}")
 
 def _dir_name(root,DGP,dim):
     #path for directories in which we will store results as pandas dataframe
@@ -287,104 +352,70 @@ def _path(root, DGP, *, dim, exp, kw):
 
 def parse_args():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--DGP", type=str, help="Data Generating Process (binary, univariate or mean)")
+    parser.add_argument("--DGP", choices=["univariate", "binary", "mean"], required=True, help="Data Generating Process")
     parser.add_argument("--effect", type=float, default=None,
-                        help="mean shift for --DGP mean, cached as DGP_variant(DGP_mean, effect=...); omit for the default effect")
+                        help="mean shift, required for --DGP mean; cached as DGP_variant(DGP_mean, effect=...)")
     parser.add_argument("--n_list", type=int, nargs="+", default=[500,1000,2000,4000], help="sample sizes n")
     parser.add_argument("--n_seeds", type=int, default=200, help="number of seeds to run")
     parser.add_argument("--dim", type=int, default=1, help="dimensionality of DGP to run")
     parser.add_argument("--u_scales", type=float, nargs="+", default=[0.], help="u_scales of DGP to run")
     parser.add_argument("--x_method", type=str, default='reggbm', help="propensity estimation method for p(a|x)")
     parser.add_argument("--mx_method", type=str, default='reggbm', help="propensity estimation method for p(a|m,x)")
-    parser.add_argument("--prop_rates", type=float, nargs="+", default=[1], help="use n^(prop_rate) data points to fit propensities")
-    parser.add_argument("--KRR_rates", type=float, nargs="+", default=[1], 
-                        help="decay the kernel ridge regression regulariser as n^(-KRR_rate)")
-    parser.add_argument("--exp", type=int, 
+    parser.add_argument("--prop_rates", type=float, nargs="+",
+                        help="for --exp 2, 3, 4, which require it: use n^(prop_rate) data points to fit propensities")
+    parser.add_argument("--KRR_rates", type=float, nargs="+",
+                        help="for --exp 1, 2, 4, which require it: decay the kernel ridge regression regulariser as n^(-KRR_rate)")
+    parser.add_argument("--estimators", nargs="+", choices=["KRR", "nystrom"], default=["KRR"],
+                        help="exact kernel ridge regressions, projected Nystrom ones, or both")
+    parser.add_argument("--n_landmarks", type=int, nargs="+",
+                        help="landmarks for nystrom: one for each of --n_list in the same order, or a single one for every n; default 10*sqrt(n)")
+    parser.add_argument("--exp", type=int, choices=[1, 2, 3, 4], required=True,
                         help="experiment to run for each u_scale: 1 for y_rate and m_rate, 2 for y_rate and a_x_rate, 3 for a_mx_rate and a_x_rate, and 4 for a_mx_rate, a_x_rate, and m_rate")
     parser.add_argument("--kw", type=str, default="test", help="filename keyword")
-    parser.add_argument("--n_jobs", type=int, default=8, help="number of jobs to run")
-    return parser.parse_args()
+    args = parser.parse_args()
+
+    #find mistakes now rather than after hours of computation
+    check_rates(parser, args.exp, args.KRR_rates, args.prop_rates)
+    if has_effect(DGPS[args.DGP]) and args.effect is None:
+        parser.error(f"--effect is required for {args.DGP}")
+    if args.effect is not None and not has_effect(DGPS[args.DGP]):
+        parser.error(f"--effect: DGP {args.DGP} has no effect size")
+    args.n_landmarks = check_landmarks(parser, "--n_landmarks", args.n_list, args.n_landmarks, "nystrom" in args.estimators)
+    args.n_list = sorted(set(args.n_list))
+    args.rates = rate_settings(args.exp, args.KRR_rates, args.prop_rates)
+    return args
 
 def main():
     jax.config.update('jax_enable_x64', True)
     args = parse_args()
-    n_list = sorted(args.n_list)
+    n_list = args.n_list
     seeds = range(args.n_seeds)
     dim = args.dim
-    u_scale_list = args.u_scales
+    DGP = DGPS[args.DGP] if args.effect is None else DGP_variant(DGPS[args.DGP], effect=args.effect)
 
-    if args.DGP == 'univariate':
-        DGP=DGP_univariate
-    elif args.DGP == 'binary':
-        DGP=DGP_binary
-    elif args.DGP == 'mean':
-        DGP=DGP_mean if args.effect is None else DGP_variant(DGP_mean, effect=args.effect)
-    else:
-        raise ValueError("DGP must be 'univariate', 'binary' or 'mean'")
-    if args.effect is not None and args.DGP != 'mean':
-        raise ValueError("--effect only applies to --DGP mean")
+    #stop now if any propensities are not cached
+    require_propensities([(args.DGP, args.effect)], n_list, args.n_seeds, args.u_scales,
+                         [(r["a_x_rate"], r["a_mx_rate"]) for r in args.rates],
+                         x_method=args.x_method, mx_method=args.mx_method, dim=dim)
 
     rows=[]
-    exp = args.exp
-    path=_path("results", DGP, dim=dim, exp=exp, kw=args.kw)
-    
+    path=_path("results", DGP, dim=dim, exp=args.exp, kw=args.kw)
+
     #start the checkpoint
     checkpoint = Checkpoint(path.with_suffix(".ckpt.jsonl"))
-    if exp == 1:
-        for u in u_scale_list:
-            #learn or read the hyperparameters from the checkpoint
-            params=checkpoint.get_params(DGP, dim, u)
-            for lam in args.KRR_rates:
-                res = run_convergence_sweep(DGP, n_list, seeds, params=params, dim=dim, u_scale=u,
-                          x_method=args.x_method, mx_method=args.mx_method,
-                          y_rate=lam, m_rate=lam, min_n=n_list[0],
-                          analytic=True, n_jobs=args.n_jobs, checkpoint=checkpoint)
-                rows.extend(res)
-                
-    elif exp == 2:
-        if len(args.KRR_rates) != len(args.prop_rates):
-            raise Exception("Experiment 2 requires KRR_rates and prop_rates to have the same length")
-        for u in u_scale_list:
-            #learn or read the hyperparameters from the checkpoint
-            params=checkpoint.get_params(DGP, dim, u)
-            for j in range(len(args.KRR_rates)):
-                
-                res = run_convergence_sweep(DGP, n_list, seeds, params=params, dim=dim, u_scale=u,
-                          x_method=args.x_method, mx_method=args.mx_method,
-                          y_rate=args.KRR_rates[j], a_x_rate=args.prop_rates[j], min_n=n_list[0],
-                          analytic=True, n_jobs=args.n_jobs, checkpoint=checkpoint)
-                rows.extend(res)
+    for u in args.u_scales:
+        #learn or read the hyperparameters from the checkpoint
+        params=checkpoint.get_params(DGP, dim, u)
+        for rates in args.rates:
+            rows.extend(run_convergence_sweep(DGP, n_list, seeds, params=params, dim=dim, u_scale=u,
+                                              x_method=args.x_method, mx_method=args.mx_method, min_n=n_list[0],
+                                              analytic=True, checkpoint=checkpoint, estimators=args.estimators,
+                                              n_landmarks=args.n_landmarks, **rates))
 
-    elif exp == 3:
-        for u in u_scale_list:
-            #learn or read the hyperparameters from the checkpoint
-            params=checkpoint.get_params(DGP, dim, u)
-            for lam in args.prop_rates:
-                res = run_convergence_sweep(DGP, n_list, seeds, params=params, dim=dim, u_scale=u,
-                          x_method=args.x_method, mx_method=args.mx_method,
-                          a_x_rate=lam, a_mx_rate=lam, min_n=n_list[0],
-                          analytic=True, n_jobs=args.n_jobs, checkpoint=checkpoint)
-                rows.extend(res)
-        
-    elif exp == 4:
-        if len(args.KRR_rates) != len(args.prop_rates):
-            raise Exception("Experiment 4 requires KRR_rates and prop_rates to have the same length")
-        for u in u_scale_list:
-            #learn or read the hyperparameters from the checkpoint
-            params=checkpoint.get_params(DGP, dim, u)
-            for j in range(len(args.KRR_rates)):
-                
-                res = run_convergence_sweep(DGP, n_list, seeds, params=params, dim=dim, u_scale=u,
-                          x_method=args.x_method, mx_method=args.mx_method,
-                          m_rate=args.KRR_rates[j], a_x_rate=args.prop_rates[j], a_mx_rate=args.prop_rates[j], min_n=n_list[0],
-                          analytic=True, n_jobs=args.n_jobs, checkpoint=checkpoint)
-                rows.extend(res)
-    else:
-        raise ValueError("Experiments must be a number between 1 and 4")
-        
     meta = {"seeds": list(seeds), "n_vals": n_list,
-                "DGP": DGP.__name__, "dim": dim, "u_scales": u_scale_list,
-                "x_method": args.x_method, "mx_method":args.mx_method, "kind": args.exp}
+                "DGP": DGP.__name__, "dim": dim, "u_scales": args.u_scales,
+                "x_method": args.x_method, "mx_method":args.mx_method, "kind": args.exp,
+                "estimators": args.estimators, "n_landmarks": args.n_landmarks}
 
     df = pd.DataFrame(rows)
     _save(path, df, meta)

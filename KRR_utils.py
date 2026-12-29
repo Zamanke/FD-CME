@@ -13,8 +13,12 @@ def _l2_norm_squared(x: Array) -> Array:
     #helper function for use in kernels
     return jnp.sum(jnp.square(x))
 
-def ard_median_heuristic(X:Array) -> Array:
-    """per-dimension median heuristic, scaled so that it matches the isotropic median heuristic"""
+def ard_median_heuristic(X:Array, max_points:int = 2000) -> Array:
+    """per-dimension median heuristic, scaled so that it matches the isotropic median heuristic.
+    Uses a fixed random subsample of max_points rows if X has more than that (None: always use every row)"""
+    if max_points is not None and X.shape[0] > max_points:
+        X = X[jax.random.permutation(jax.random.key(0), X.shape[0])[:max_points]]
+
     def differences(x,y):
         return jnp.square(x-y)
 
@@ -52,8 +56,8 @@ def gaussian_gram(X:Array,Y:Array,sigma:Array) -> Array:
     return vmap(vmap(Gaussian, (None, 0)), (0, None))(X, Y)
 
 def init_lengthscales(Z: Array) -> Array:
-    """ARD median heuristic initial lengthscales, where very small values get replaced by 1."""
-    med = ard_median_heuristic(Z)
+    """ARD median heuristic initial lengthscales from every row of Z, where very small values get replaced by 1."""
+    med = ard_median_heuristic(Z, max_points=None)
     return jnp.where(med > 1e-8, med, 1.)
 
 def make_folds(n: int, nfolds: int = 5, rng_key: Array = None):
@@ -230,7 +234,7 @@ def learn_hyperparams(A: Array,
 
     # outcome regression
     AMX = jnp.concatenate((A, M, X), axis=1)
-    Y_kernel = gaussian_kernel(ard_median_heuristic(Y))
+    Y_kernel = gaussian_kernel(ard_median_heuristic(Y, max_points=None))
     K_Y = Y_kernel.make_distance_matrix(Y, Y)
     lambda_y, s_AMX, _ = fit_krr_cv(AMX, K_Y, init_lengthscales(AMX),
                                     nfolds=nfolds, rng_key=rng_key,

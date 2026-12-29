@@ -1,5 +1,8 @@
 #!/bin/bash
 #SBATCH --job-name=cache_prop
+#SBATCH --partition=cpu_backfill
+#SBATCH --requeue
+#SBATCH --open-mode=append
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=40
@@ -24,6 +27,6 @@ cd /nfs/ghome/live/zamanke/FD-CME || exit 1
 python -c "import sys, sklearn, jax, joblib; print(sys.executable, sklearn.__version__)" || exit 1
 
 python cache_propensities.py --DGP univariate \
-    --n_list 1000 2000 4000 8000 16000 --n_seeds 200 \
+    --n_list 1000 2000 4000 8000 --n_seeds 200 \
     --n_jobs $((SLURM_CPUS_PER_TASK / 2)) \
     "$@"
