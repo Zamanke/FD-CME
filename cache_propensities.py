@@ -21,6 +21,9 @@ from DGPs import (DGP_univariate, DGP_binary, DGP_null_AM, DGP_null_MY, DGP_null
 #warn when a propensity model is fitted on fewer points than this: cross-validation is unreliable and can crash
 MIN_FIT = 16
 
+#write the propensities to disk each time this many seeds have been fitted, so that a preempted job loses little work
+SAVE_EVERY = 50
+
 #DGPs available from the command line
 DGPS = {"univariate": DGP_univariate, "binary": DGP_binary,
         "null_AM": DGP_null_AM, "null_MY": DGP_null_MY, "null_none": DGP_null_none,
@@ -192,7 +195,8 @@ def save_propensities(DGP, n, seeds, *, root="propensities", dim=1, u_scale=0.,
 
     Fits run in parallel over seeds (n_jobs worker processes, -1 = all cores), with
     sklearn's own parallelism off inside each fit. Data generation, checksums and
-    file writes stay in this process.
+    file writes stay in this process. The files are written after every SAVE_EVERY seeds, so a job that is
+    stopped and run again continues from the last write.
     """
     seeds = [int(s) for s in seeds]
     fit_version = _fit_version()
@@ -227,24 +231,28 @@ def save_propensities(DGP, n, seeds, *, root="propensities", dim=1, u_scale=0.,
     #seed -> {key: (method, n_fit, kind, use_m)}: only the models that seed needs
     seed_jobs = {s: {k: paths[k][1:] for k in todo if s in todo[k]} for s in seeds}
     seed_jobs = {s: j for s, j in seed_jobs.items() if j}
-    results = Parallel(n_jobs=n_jobs)(
+    #the generator gives each seed's results in order while the workers carry on with later seeds
+    results = Parallel(n_jobs=n_jobs, return_as="generator")(
         delayed(_fit_seed)(*data[s], n, j, n_folds, within_halves) for s, j in seed_jobs.items())
-    fitted = dict(zip(seed_jobs, results))
 
     _prop_dir_name(root, DGP, n, dim, u_scale).mkdir(parents=True, exist_ok=True)
-    for key, fit_seeds in todo.items():
-        path, method, n_fit, kind, use_m = paths[key]
-        rows = dict(existing[key])
-        for s in fit_seeds:
-            rows[s] = (fitted[s][key], checksums[use_m][s])
-        all_seeds = sorted(rows)
-        meta = {"seeds": all_seeds,
-                "checksums": {str(s): rows[s][1] for s in all_seeds},
-                "inputs": "A,X,M" if use_m else "A,X",
-                "fit_version": fit_version,
-                "DGP": DGP.__name__, "n": n, "dim": dim, "u_scale": u_scale,
-                "method": method, "n_fit": n_fit, "kind": kind, "n_folds": n_folds, "within_halves": within_halves}
-        _atomic_save(path, np.stack([rows[s][0] for s in all_seeds]), meta)
+    rows = {key: dict(existing[key]) for key in todo}       #key -> {seed: (row, checksum)} to write to disk
+    for i, (s, fitted) in enumerate(zip(seed_jobs, results), start=1):
+        for key, row in fitted.items():
+            rows[key][s] = (row, checksums[paths[key][4]][s])
+        if i % SAVE_EVERY and i < len(seed_jobs):
+            continue
+        for key in todo:
+            path, method, n_fit, kind, use_m = paths[key]
+            all_seeds = sorted(rows[key])
+            meta = {"seeds": all_seeds,
+                    "checksums": {str(s): rows[key][s][1] for s in all_seeds},
+                    "inputs": "A,X,M" if use_m else "A,X",
+                    "fit_version": fit_version,
+                    "DGP": DGP.__name__, "n": n, "dim": dim, "u_scale": u_scale,
+                    "method": method, "n_fit": n_fit, "kind": kind, "n_folds": n_folds, "within_halves": within_halves}
+            _atomic_save(path, np.stack([rows[key][s][0] for s in all_seeds]), meta)
+        print(f"{DGP.__name__}, n={n}, u_scale={u_scale:g}: {i}/{len(seed_jobs)} seeds fitted and saved", flush=True)
     return paths
     
 def load_propensities(DGP, n:int, seeds:list, *, root="propensities", dim=1, u_scale=0.,
