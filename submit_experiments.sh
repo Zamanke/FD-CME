@@ -1,7 +1,8 @@
 #!/bin/bash
 # Submits every convergence and KTE experiment. Run on the login node, from the repository:
-#     bash submit_experiments.sh                    every DGP
-#     bash submit_experiments.sh mean null_AM       only these
+#     bash submit_experiments.sh a100                     every DGP, with the GPU jobs on the a100 partition
+#     bash submit_experiments.sh gpu_lowp mean null_AM    only these DGPs, with the GPU jobs on gpu_lowp
+#     bash submit_experiments.sh a100,gpu_lowp mean       each GPU job on whichever partition can start it first
 #
 # For each DGP, the caching jobs run one after the other, as they can write to the same files. Its experiments start once
 # they have all finished. If a job fails or times out, cancel whatever is still queued or running for that DGP and run this
@@ -16,9 +17,18 @@ CONFOUNDING="0 0.5 1 2"                 # u_scales of the experiments that do; m
 SEEDS=500                               # KTE experiments
 CONV_SEEDS=200                          # convergence experiments
 
+# The first argument is the partition for the GPU jobs, and the rest are DGPs
+partition=$1
+case $partition in
+    a100|a100,gpu_lowp|gpu_lowp,a100) time=05:00:00 ;;
+    gpu_lowp) time=03:00:00 ;;          # H100s and H200s: KTE.sh and convergence.sh exclude the L40S nodes
+    *) echo "usage: bash submit_experiments.sh a100|gpu_lowp|a100,gpu_lowp [DGPs]"; exit 1 ;;
+esac
+shift                                   # drop the partition, leaving only the DGPs
+
 cache() { sbatch --parsable ${after:+--dependency=afterok:$after} cache_prop.sh "$@"; }
 gpu() {         # usage: gpu results_file script arguments
-    if [ -e "$1" ]; then echo "skipped, results exist: $1"; else sbatch --dependency=afterok:$after "${@:2}"; fi
+    if [ -e "$1" ]; then echo "skipped, results exist: $1"; else sbatch --partition=$partition --time=$time --dependency=afterok:$after "${@:2}"; fi
 }
 
 selected=${*:-mean variance skewness kurtosis null_AM null_MY null_none}
