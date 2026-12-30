@@ -33,9 +33,10 @@ class KTECheckpoint(Checkpoint):
     #checkpoint allows the job to be preemptible
     _not_key = ("T", "device")
 
-def _statistic(test, data, p_a_x, p_a_mx, folds, *, seed, kernels, lambda_m, lambda_y, clip, n_landmarks, n_landmarks_Y):
+def _statistic(test, data, p_a_x, p_a_mx, folds, within_halves, *, seed, kernels, lambda_m, lambda_y, clip, n_landmarks, n_landmarks_Y):
     #return the test statistic as a float using the specified methods
-    kw = dict(**kernels, lambda_m=lambda_m, lambda_y=lambda_y, clip=clip, folds=folds)
+    kw = dict(**kernels, lambda_m=lambda_m, lambda_y=lambda_y, clip=clip, folds=folds,
+              within_halves=within_halves)
     if test == "KRR":
         return float(KTE_KRR(*data, p_a_x, p_a_mx, **kw))
     return float(KTE_nystrom(*data, p_a_x, p_a_mx, n_landmarks=n_landmarks, n_landmarks_Y=n_landmarks_Y,
@@ -43,19 +44,20 @@ def _statistic(test, data, p_a_x, p_a_mx, folds, *, seed, kernels, lambda_m, lam
 
 def run_KTE_sweep(DGP, n_list, seeds, *, effect=None, null=False, u_scale=0., tests=("KRR", "nystrom"), min_n=None,
                   y_rate=1, m_rate=1, a_x_rate=1, a_mx_rate=1, x_method="reggbm", mx_method="reggbm", n_folds=2,
-                  n_landmarks=None, n_landmarks_Y=None, clip_propensities=1e-5, cache_root="propensities", checkpoint):
+                  within_halves=False, n_landmarks=None, n_landmarks_Y=None, clip_propensities=1e-5, cache_root="propensities", checkpoint):
     """Run every (n, seed, test) for one DGP and return one row for each, with the test statistic in "T".
 
     effect, null : only recorded in the rows
     min_n        : the n at which the learned ridge penalties are used unchanged
     n_landmarks, n_landmarks_Y : {n: number of landmarks} for nystrom; None for the default of landmark_sizes
+    n_folds, within_halves : crossfit with n_folds folds, or with n_folds folds inside each half of the data separately
     checkpoint   : KTECheckpoint, which stores the hyperparameters and makes the job preemptible
     """
     min_n = min(n_list) if min_n is None else min_n
     n_landmarks = n_landmarks or landmark_sizes(n_list)
     n_landmarks_Y = n_landmarks_Y or landmark_sizes(n_list)
     prop_kw = dict(u_scale=u_scale, dim=1, full=False, root=cache_root, x_method=x_method, mx_method=mx_method,
-                   a_x_rate=a_x_rate, a_mx_rate=a_mx_rate, n_folds=n_folds)
+                   a_x_rate=a_x_rate, a_mx_rate=a_mx_rate, n_folds=n_folds, within_halves=within_halves)
     device = jax.devices()[0]
     kernels = None
 
@@ -66,7 +68,8 @@ def run_KTE_sweep(DGP, n_list, seeds, *, effect=None, null=False, u_scale=0., te
                 "a_x_rate": a_x_rate, "a_mx_rate": a_mx_rate, "min_n": min_n, "n_folds": n_folds,
                 "n_landmarks": n_landmarks[n] if nystrom else None,
                 "n_landmarks_Y": n_landmarks_Y[n] if nystrom else None,
-                "clip_propensities": clip_propensities}
+                "clip_propensities": clip_propensities,
+                **({"within_halves": True} if within_halves else {})}   #left out otherwise, to match older checkpoints
 
     rows = []
     for n in n_list:
@@ -101,7 +104,7 @@ def run_KTE_sweep(DGP, n_list, seeds, *, effect=None, null=False, u_scale=0., te
                 if (s, test) not in done:
 
                     #compute statistic as float
-                    T = _statistic(test, data, props["a_x"][i], props["a_mx"][i], props["folds"], seed=s,
+                    T = _statistic(test, data, props["a_x"][i], props["a_mx"][i], props["folds"], within_halves, seed=s,
                                    kernels=kernels, clip=clip_propensities,
                                    lambda_m=_scaled_lambda(lambda_m, n, m_rate, min_n),
                                    lambda_y=_scaled_lambda(lambda_y, n, y_rate, min_n),
@@ -159,6 +162,8 @@ def parse_args():
                         "--n_list. Set it if you split --n_list over several jobs")
     parser.add_argument("--tests", nargs="+", choices=["KRR", "nystrom"], default=["KRR", "nystrom"], help="tests to run")
     parser.add_argument("--n_folds", type=int, default=2, help="number of crossfitting folds")
+    parser.add_argument("--within_halves", action="store_true", help="crossfit inside each half of the data separately, with "
+                        "--n_folds folds in each, so that the two halves share no nuisances")
     parser.add_argument("--n_landmarks", type=int, nargs="+", help="landmarks for the regressions in KTE_nystrom: one for each of "
                         "--n_list in the same order, or a single one for every n; default 10*sqrt(n)")
     parser.add_argument("--n_landmarks_Y", type=int, nargs="+", help="landmarks for Y in KTE_nystrom, given in the same way")
@@ -197,7 +202,7 @@ def main():
     args = parse_args()
     require_propensities([(c["name"], c["effect"]) for c in args.configs], args.n_list, args.n_seeds, args.u_scales,
                          [(r["a_x_rate"], r["a_mx_rate"]) for r in args.rates], x_method=args.x_method,
-                         mx_method=args.mx_method, n_folds=args.n_folds, full=False)
+                         mx_method=args.mx_method, n_folds=args.n_folds, within_halves=args.within_halves, full=False)
 
     seeds = range(args.n_seeds)
     path = Path("results") / "KTE" / f"e{args.exp}_{args.kw}.pkl"
@@ -209,8 +214,8 @@ def main():
             for rates in args.rates:
                 rows.extend(run_KTE_sweep(config["DGP"], args.n_list, seeds, effect=config["effect"], null=config["null"],
                                           u_scale=u_scale, tests=args.tests, min_n=args.min_n, x_method=args.x_method,
-                                          mx_method=args.mx_method, n_folds=args.n_folds, n_landmarks=args.n_landmarks,
-                                          n_landmarks_Y=args.n_landmarks_Y, checkpoint=checkpoint, **rates))
+                                          mx_method=args.mx_method, n_folds=args.n_folds, within_halves=args.within_halves,
+                                          n_landmarks=args.n_landmarks, n_landmarks_Y=args.n_landmarks_Y, checkpoint=checkpoint, **rates))
 
     df = pd.DataFrame(rows)
     meta = {k: v for k, v in vars(args).items() if k != "configs"}

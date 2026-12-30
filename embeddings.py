@@ -338,13 +338,15 @@ def MoG_MMD_os(Y_tr,Y_te,dr,EIF_estimate,means,variances,probs,bandwidth=1,block
     #MMD based on doubly robust mean embedding for distribution P and a mixture of Gaussians
     return MoG_MMD_pi(jnp.concatenate((Y_tr,Y_te)),jnp.concatenate((EIF_estimate,dr)),means,variances,probs,bandwidth,block)
 
-def _crossfit_splits(A, M, X, p_a_x, p_a_mx, folds, clip):
-    """[(tr, te, split)] for each fold: te = the fold, tr = everything else, split = positional arguments of the
+def _crossfit_splits(A, M, X, p_a_x, p_a_mx, folds, within_halves, clip):
+    """[(tr, te, split)] for each fold: te = the fold, tr = everything else (in the same half if within_halves), split = positional arguments of the
     one_step_* functions, with clipped propensities. 
     
     folds is an array where each element labels which fold that element of A/M/X is in."""
     N = A.shape[0]
     if folds is None:
+        if within_halves:
+            raise ValueError("within_halves needs folds")
         if N % 2 or not p_a_x.shape == p_a_mx.shape == (2, N // 2, 2):
             raise ValueError("folds=None expects 2n data points and propensities of shape (2, n, 2)")
         folds = np.repeat([0, 1], N // 2)
@@ -355,7 +357,14 @@ def _crossfit_splits(A, M, X, p_a_x, p_a_mx, folds, clip):
     if N % 2 or folds.shape != (N,) or labels.size < 2 or not p_a_x.shape == p_a_mx.shape == (N, 2):
         raise ValueError("expected 2n data points, fold labels (2n,) with at least 2 folds and propensities (2n, 2)")
     p_a_x, p_a_mx = jnp.clip(p_a_x, clip, 1 - clip), jnp.clip(p_a_mx, clip, 1 - clip)
-    splits = [(np.flatnonzero(folds != k), np.flatnonzero(folds == k)) for k in labels]
+    if within_halves:
+        half = np.arange(N) // (N // 2)
+        half_of = {k: np.unique(half[folds == k]) for k in labels}
+        if any(h.size > 1 for h in half_of.values()) or any(sum(h[0] == j for h in half_of.values()) < 2 for j in (0, 1)):
+            raise ValueError("within_halves needs at least 2 folds in each half, and no fold in both")
+        splits = [(np.flatnonzero((folds != k) & (half == half_of[k][0])), np.flatnonzero(folds == k)) for k in labels]
+    else:
+        splits = [(np.flatnonzero(folds != k), np.flatnonzero(folds == k)) for k in labels]
     return [(tr, te, (A[tr], M[tr], X[tr], A[te], M[te], X[te], p_a_x[te], p_a_mx[te])) for tr, te in splits]
 
 @jax.jit
@@ -365,11 +374,13 @@ def _one_step_difference_KRR(split, kw):
     dr_0, rhs_0, _ = one_step_terms_KRR(*split, a0=0, **kw)     # K_reg does not depend on a0
     return dr_1 - dr_0, jnp.linalg.solve(K_reg, sum(rhs_1) - sum(rhs_0))
 
-def KTE_KRR(A, M, X, Y, p_a_x, p_a_mx, *, kA, kM, kX, kA_m, kX_m, lambda_m, lambda_y, kY=None, clip=1e-5, folds=None):
+def KTE_KRR(A, M, X, Y, p_a_x, p_a_mx, *, kA, kM, kX, kA_m, kX_m, lambda_m, lambda_y, kY=None, clip=1e-5, folds=None,
+            within_halves=False):
     """Doubly robust kernel treatment effect statistic with K-fold crossfitting, from precomputed (cached) propensities.
 
     Cross U-statistic for H0: the counterfactual mean embeddings under a0=1 and a0=0 are equal. 
-    psi(Z_i), the uncentred EIF(a0=1) - EIF(a0=0), uses nuisances fitted on all points outside i's fold. 
+    psi(Z_i), the uncentred EIF(a0=1) - EIF(a0=0), uses nuisances fitted on all points outside i's fold, or only on those
+    in the same half as i if within_halves. 
     Whatever the folds are, the first n points are then compared with the last n points:
         h   = mean_{j>n} psi(Z_j)
         f_i = <psi(Z_i), h>,  i<=n
@@ -382,6 +393,9 @@ def KTE_KRR(A, M, X, Y, p_a_x, p_a_mx, *, kA, kM, kX, kA_m, kX_m, lambda_m, lamb
                  out-of-fold P(A=0|.), P(A=1|.): row i comes from a model fitted on the points outside i's fold
     folds      : (2n,) fold labels (concrete, not traced), or None for the two halves. With more than two folds, spread
                  each fold over both halves, e.g. np.arange(2n) % K
+    within_halves : crossfit inside each half separately, so that the two halves share no nuisances. Otherwise their errors
+                 are dependent, which shifts T when the propensities are poor. Needs folds with every fold inside one half,
+                 e.g. fold_labels(n, K, within_halves=True), and propensities fitted in the same way
     kY         : kernel on Y; median heuristic on the last n points if None
     returns    : scalar T
     """
@@ -392,7 +406,7 @@ def KTE_KRR(A, M, X, Y, p_a_x, p_a_mx, *, kA, kM, kX, kA_m, kX_m, lambda_m, lamb
 
     #psi(Z_i) = sum_l psi[i,l] phi(Y_l)
     psi = jnp.zeros((2 * n, 2 * n), p_a_x.dtype)
-    for tr, te, split in _crossfit_splits(A, M, X, p_a_x, p_a_mx, folds, clip):
+    for tr, te, split in _crossfit_splits(A, M, X, p_a_x, p_a_mx, folds, within_halves, clip):
         dr, reg = _one_step_difference_KRR(split, kw)
         psi = psi.at[te, te].set(dr).at[np.ix_(te, tr)].set(reg.T)
 
@@ -423,14 +437,14 @@ def one_step_coordinates_nystrom(A_tr, M_tr, X_tr, Y_tr, A_te, M_te, X_te, Y_te,
                          A_te.shape[0], block)
 
 def KTE_nystrom(A, M, X, Y, p_a_x, p_a_mx, *, kA, kM, kX, kA_m, kX_m, lambda_m, lambda_y, kY=None, clip=1e-5,
-                folds=None, n_landmarks=200, n_landmarks_Y=200, block=2048, jitter=1e-8, rng_key=None):
+                folds=None, within_halves=False, n_landmarks=200, n_landmarks_Y=200, block=2048, jitter=1e-8, rng_key=None):
     """KTE_KRR for large n: the same K-fold crossfitted statistic, with Nystrom ridge regressions and a projected
     outcome embedding.
 
     Projecting phi(Y) costs power and too few regression landmarks can break calibration: increase
     n_landmarks until T is stable.
 
-    A, M, X, Y, p_a_x, p_a_mx, folds : as in KTE_KRR
+    A, M, X, Y, p_a_x, p_a_mx, folds, within_halves : as in KTE_KRR
     n_landmarks : landmarks for both regressions, drawn uniformly from each fold's training points
     n_landmarks_Y : landmarks for phi(Y), drawn uniformly from the last n points
     kY          : kernel on Y; median heuristic on the last n points if None
@@ -439,7 +453,7 @@ def KTE_nystrom(A, M, X, Y, p_a_x, p_a_mx, *, kA, kM, kX, kA_m, kX_m, lambda_m, 
     returns     : scalar T
     """
     n = A.shape[0] // 2
-    splits = _crossfit_splits(A, M, X, p_a_x, p_a_mx, folds, clip)
+    splits = _crossfit_splits(A, M, X, p_a_x, p_a_mx, folds, within_halves, clip)
     keys = jax.random.split(jax.random.key(0) if rng_key is None else rng_key, len(splits) + 1)
 
     # chosen from the second half, which f does not run over

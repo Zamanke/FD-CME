@@ -22,6 +22,7 @@
 #        sbatch KTE.sh --exp power --DGPs mean --effects 0.125 0.25 0.5 --kw mean
 #        sbatch KTE.sh --exp confounding --DGPs mean --effects 0.25 --u_scales 0 0.5 1 2 --kw mean
 #        sbatch KTE.sh --exp 4 --DGPs mean --effects 0.25 --KRR_rates 1 0.5 --prop_rates 1 0.5 --kw mean
+# Add --n_folds 5 --within_halves to crossfit inside each half of the data separately, as submit_experiments.sh does.
 # Run "python run_KTE_experiment.py --help" for all options. Options given here override the ones below.
 # --exp and --kw name the checkpoint and results files, so no two jobs may share both.
 #
