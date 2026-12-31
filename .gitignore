@@ -1,8 +1,14 @@
-#Project-specific
-propensities/
-logs/
-results/*.pkl
-results/*.json
+#Project-specific stuff
+propensities/*
+!propensities/.gitkeep
+results/*
+!results/.gitkeep
+figures/*
+!figures/.gitkeep
+!figures/*.png
+!figures/*.tex
+logs/*
+!logs/.gitkeep
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
