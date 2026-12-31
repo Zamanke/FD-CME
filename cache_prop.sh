@@ -1,6 +1,7 @@
 #!/bin/bash
 #SBATCH --job-name=cache_prop
 #SBATCH --partition=cpu_backfill
+#SBATCH --exclude=gpu-380-13
 #SBATCH --requeue
 #SBATCH --open-mode=append
 #SBATCH --nodes=1
