@@ -50,8 +50,8 @@ def analytic_DGP_quantities(DGP_name, u_scale, effect=None, treatment=1):
     return means, variances, probs
 
 #jit compile the settings
-_one_step_weights = jax.jit(one_step_weights_KRR)
-_plugin_weights = jax.jit(plugin_weights_KRR)
+_one_step_weights = jax.jit(one_step_weights_KRR, static_argnames=("y_rate", "m_rate"))
+_plugin_weights = jax.jit(plugin_weights_KRR, static_argnames=("y_rate", "m_rate"))
 _mog_mmd_os = jax.jit(MoG_MMD_os)
 _mog_mmd_pi = jax.jit(MoG_MMD_pi)
 _mmd_os = jax.jit(MMD_os)
@@ -124,10 +124,7 @@ def _clip(p, c):
     #clip propensities to be in range (c, 1-c)
     return jnp.clip(p, c, 1 - c)
 
-def _scaled_lambda(lam, n_tr, rate, min_n):
-    return (n_tr / min_n) ** (1 - rate) * lam
-
-def _single_loop(data, *, n, a0, kA, kM, kX, kA_m, kX_m, lambda_os, lambda_pi, clip, crossfit, analytic,
+def _single_loop(data, *, n, a0, kA, kM, kX, kA_m, kX_m, lambda_m, lambda_y, y_rate, m_rate, clip, crossfit, analytic,
               means, variances, probs, Y_truth, n_landmarks=None, seed=0):
     """data: {'A','M','X','Y': (2n, d), 'p_ax','p_amx': (2, n, 2), 'p_full': (2n, 2)} for one seed.
     n_landmarks: use projected Nystrom regressions with this many landmarks, drawn using seed. None for exact KRR"""
@@ -149,21 +146,21 @@ def _single_loop(data, *, n, a0, kA, kM, kX, kA_m, kX_m, lambda_os, lambda_pi, c
 
     #clip the propensities
     p_ax, p_amx = _clip(data["p_ax"], clip), _clip(data["p_amx"], clip)
-    one_step_kw = dict(kA=kA, kM=kM, kX=kX, kA_m=kA_m, kX_m=kX_m, lambda_m=lambda_os[0], lambda_y=lambda_os[1], a0=a0)
+    KRR_kw = dict(kA=kA, kM=kM, kX=kX, kA_m=kA_m, kX_m=kX_m, lambda_m=lambda_m, lambda_y=lambda_y, a0=a0,
+                  y_rate=y_rate, m_rate=m_rate)
 
     # fold 1: nuisances fitted on tr, evaluated on te
     dr_1, EIF_1 = fold_1(A[tr], M[tr], X[tr], A[te], M[te], X[te],
-                         p_ax[0], p_amx[0], **one_step_kw)
+                         p_ax[0], p_amx[0], **KRR_kw)
     if crossfit:
         # fold 2: nuisances fitted on te, evaluated on tr
         dr_2, EIF_2 = fold_2(A[te], M[te], X[te], A[tr], M[tr], X[tr],
-                             p_ax[1], p_amx[1], **one_step_kw)
+                             p_ax[1], p_amx[1], **KRR_kw)
         w_te, w_tr = 0.5 * (dr_1 + EIF_2), 0.5 * (EIF_1 + dr_2)
     else:
         w_te, w_tr = dr_1, EIF_1
 
-    plugin = plugin_weights(A, M, X, _clip(data["p_full"], clip), kA=kA, kM=kM, kX=kX, kA_m=kA_m, kX_m=kX_m,
-                            lambda_m=lambda_pi[0], lambda_y=lambda_pi[1], a0=a0)
+    plugin = plugin_weights(A, M, X, _clip(data["p_full"], clip), **KRR_kw)
 
     if analytic:
         div_dr = jnp.sqrt(_mog_mmd_os(Y[tr], Y[te], w_te, w_tr, means, variances, probs))
@@ -175,7 +172,7 @@ def _single_loop(data, *, n, a0, kA, kM, kX, kA_m, kX_m, lambda_os, lambda_pi, c
 
 def run_convergence_sweep(DGP, n_list, seeds, *, params, checkpoint, dim=1, treatment=1, u_scale=0.,
                           x_method="reggbm", mx_method="reggbm",
-                          y_rate=1, m_rate=1, min_n=None, a_x_rate=1, a_mx_rate=1,
+                          y_rate=1, m_rate=1, a_x_rate=1, a_mx_rate=1,
                           analytic=False, true_data=None, crossfit=True,
                           clip_propensities=1e-5,
                           cache_root="propensities",
@@ -191,8 +188,6 @@ def run_convergence_sweep(DGP, n_list, seeds, *, params, checkpoint, dim=1, trea
     if analytic and DGP.__name__ not in ("DGP_binary", "DGP_univariate") and _mean_shift_effect(DGP) is None:
         raise Exception("Analytic ground truth only works for binary, univariate or mean-shift DGP.")
 
-    if min_n is None:
-        min_n = min(n_list)
     n_landmarks = n_landmarks or landmark_sizes(n_list)
 
     seeds = [int(s) for s in seeds]
@@ -220,7 +215,7 @@ def run_convergence_sweep(DGP, n_list, seeds, *, params, checkpoint, dim=1, trea
                         "subsample": None, "a0": treatment, "u_scale": u_scale,
                         "x_method": x_method, "mx_method": mx_method,
                         "tabular_m": False, "tabular_y": False,
-                        "y_rate": y_rate, "m_rate": m_rate, "min_n": min_n,
+                        "y_rate": y_rate, "m_rate": m_rate,
                         "a_x_rate": a_x_rate, "a_mx_rate": a_mx_rate,
                         "analytic": analytic, "crossfit": crossfit,
                         "clip_propensities": clip_propensities,
@@ -257,10 +252,7 @@ def run_convergence_sweep(DGP, n_list, seeds, *, params, checkpoint, dim=1, trea
                     continue
                 #get a dictionary with the MMDs
                 out = _single_loop(xs, n=n, a0=treatment, kA=kA, kM=kM, kX=kX, kA_m=kA_m, kX_m=kX_m,
-                                   lambda_os=(_scaled_lambda(lambda_m, n, m_rate, min_n),
-                                              _scaled_lambda(lambda_y, n, y_rate, min_n)),
-                                   lambda_pi=(_scaled_lambda(lambda_m, 2*n, m_rate, 2*min_n),
-                                              _scaled_lambda(lambda_y, 2*n, y_rate, 2*min_n)),
+                                   lambda_m=lambda_m, lambda_y=lambda_y, y_rate=y_rate, m_rate=m_rate,
                                    clip=clip_propensities, crossfit=crossfit, analytic=analytic,
                                    means=means, variances=variances, probs=probs, Y_truth=Y_truth,
                                    n_landmarks=settings[s, e]["n_landmarks"], seed=s)
@@ -281,8 +273,8 @@ def run_convergence_sweep(DGP, n_list, seeds, *, params, checkpoint, dim=1, trea
     return rows
 
 def rate_settings(exp, KRR_rates, prop_rates):
-    """Rates to run for each experiment: the ridge penalties decay as n^(-rate) relative to well-specified ones, and the
-    propensities are fitted on n^rate points. Rate 1 is no misspecification."""
+    """Rates to run for each experiment: the misspecified regressions and propensities are fitted on only the first n^rate
+    of their n points. Rate 1 is no misspecification."""
     ones = dict(y_rate=1, m_rate=1, a_x_rate=1, a_mx_rate=1)
     if str(exp) == "1":
         return [{**ones, "y_rate": r, "m_rate": r} for r in KRR_rates]
@@ -302,6 +294,8 @@ def check_rates(parser, exp, KRR_rates, prop_rates):
             parser.error(f"--exp {exp} does not use {option}")
         if used and not given:
             parser.error(f"--exp {exp} requires {option}")
+    if any(not 0 < r <= 1 for r in (KRR_rates or []) + (prop_rates or [])):
+        parser.error("rates must be above 0 and at most 1")
     if uses_KRR and uses_prop and len(KRR_rates) != len(prop_rates):
         parser.error(f"--exp {exp} requires --KRR_rates and --prop_rates to have the same length")
 
@@ -364,7 +358,7 @@ def parse_args():
     parser.add_argument("--prop_rates", type=float, nargs="+",
                         help="for --exp 2, 3, 4, which require it: use n^(prop_rate) data points to fit propensities")
     parser.add_argument("--KRR_rates", type=float, nargs="+",
-                        help="for --exp 1, 2, 4, which require it: decay the kernel ridge regression regulariser as n^(-KRR_rate)")
+                        help="for --exp 1, 2, 4, which require it: use n^(KRR_rate) data points to fit the kernel ridge regressions")
     parser.add_argument("--estimators", nargs="+", choices=["KRR", "nystrom"], default=["KRR"],
                         help="exact kernel ridge regressions, projected Nystrom ones, or both")
     parser.add_argument("--n_landmarks", type=int, nargs="+",
@@ -408,7 +402,7 @@ def main():
         params=checkpoint.get_params(DGP, dim, u)
         for rates in args.rates:
             rows.extend(run_convergence_sweep(DGP, n_list, seeds, params=params, dim=dim, u_scale=u,
-                                              x_method=args.x_method, mx_method=args.mx_method, min_n=n_list[0],
+                                              x_method=args.x_method, mx_method=args.mx_method,
                                               analytic=True, checkpoint=checkpoint, estimators=args.estimators,
                                               n_landmarks=args.n_landmarks, **rates))
 

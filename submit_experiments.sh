@@ -17,6 +17,12 @@ CONFOUNDING="0 0.5 1 2"                 # u_scales of the experiments that do; m
 SEEDS=500                               # KTE experiments
 CONV_SEEDS=200                          # convergence experiments
 
+# Misspecified regressions and propensities are fitted on only n^rate points.
+# In experiments 1 and 3, the errors of the misspecified nuisances are multiplied only by those of well-specified ones.
+# In 2 and 4, the errors of a misspecified regression and a misspecified p(a|x) are multiplied, so both have to be smaller.
+RATE_13=0.5                             # experiments 1 and 3
+RATE_24=0.8                             # experiments 2 and 4
+
 # Crossfitting of the KTE experiments: 5 folds inside each half of the data. TAG is added to the names of the results files.
 # For the original version, where each half's nuisances are fitted on the other half, use CROSSFIT="--n_folds 2" and TAG=""
 CROSSFIT="--n_folds 5 --within_halves"
@@ -46,7 +52,9 @@ chosen() { [[ " $selected " == *" $1 "* ]]; }
 if chosen mean; then
     after=""
     after=$(cache --DGP mean --effects 0.25 --n_list $LARGE --n_seeds $CONV_SEEDS --u_scales $CONFOUNDING)
-    after=$(cache --DGP mean --effects 0.25 --n_list $LARGE --n_seeds $CONV_SEEDS --u_scales $U --a_x_rate 0.5 --a_mx_rate 0.5)
+    for r in $RATE_13 $RATE_24; do
+        after=$(cache --DGP mean --effects 0.25 --n_list $LARGE --n_seeds $CONV_SEEDS --u_scales $U --a_x_rate $r --a_mx_rate $r)
+    done
     for e in 0.125 0.25 0.5; do     # one job for each effect size and u_scale keeps them within the time limit
         after=$(cache --DGP mean --effects $e --n_list $SMALL --n_seeds $SEEDS --u_scales $U --no_full $CROSSFIT)
     done
@@ -56,10 +64,10 @@ if chosen mean; then
 
     res=results/DGP_mean_effect0.25_d1
     conv="convergence.sh --DGP mean --effect 0.25 --n_list $LARGE --n_seeds $CONV_SEEDS --estimators KRR nystrom"
-    gpu $res/e1_misspec.pkl $conv --exp 1 --KRR_rates 1 0.1 --u_scales $U --kw misspec            # rate 1 is the well-specified baseline for all four
-    gpu $res/e2_misspec.pkl $conv --exp 2 --KRR_rates 0.1 --prop_rates 0.5 --u_scales $U --kw misspec
-    gpu $res/e3_misspec.pkl $conv --exp 3 --prop_rates 0.5 --u_scales $U --kw misspec
-    gpu $res/e4_misspec.pkl $conv --exp 4 --KRR_rates 0.1 --prop_rates 0.5 --u_scales $U --kw misspec
+    gpu $res/e1_misspec_rate$RATE_13.pkl $conv --exp 1 --KRR_rates 1 $RATE_13 --u_scales $U --kw misspec_rate$RATE_13            # rate 1 is the well-specified baseline for all four
+    gpu $res/e2_misspec_rate$RATE_24.pkl $conv --exp 2 --KRR_rates $RATE_24 --prop_rates $RATE_24 --u_scales $U --kw misspec_rate$RATE_24
+    gpu $res/e3_misspec_rate$RATE_13.pkl $conv --exp 3 --prop_rates $RATE_13 --u_scales $U --kw misspec_rate$RATE_13
+    gpu $res/e4_misspec_rate$RATE_24.pkl $conv --exp 4 --KRR_rates $RATE_24 --prop_rates $RATE_24 --u_scales $U --kw misspec_rate$RATE_24
     gpu $res/e1_confounding.pkl $conv --exp 1 --KRR_rates 1 --u_scales 0 1 2 --kw confounding           # u_scale 0.5 is the baseline above
 
     kte="KTE.sh --DGPs mean --n_list $SMALL --n_seeds $SEEDS --kw mean$TAG $CROSSFIT"
@@ -98,12 +106,14 @@ for DGP in null_AM null_MY null_none; do
         after=$(cache --DGP $DGP $effects --n_list $SMALL --n_seeds $SEEDS --u_scales $u --no_full $CROSSFIT)
     done
     after=$(cache --DGP $DGP $effects --n_list $LARGE --n_seeds $SEEDS --u_scales $U --no_full $CROSSFIT)
-    after=$(cache --DGP $DGP $effects --n_list $LARGE --n_seeds $SEEDS --u_scales $U --a_x_rate 0.5 --a_mx_rate 0.5 --no_full $CROSSFIT)
+    for r in $RATE_13 $RATE_24; do
+        after=$(cache --DGP $DGP $effects --n_list $LARGE --n_seeds $SEEDS --u_scales $U --a_x_rate $r --a_mx_rate $r --no_full $CROSSFIT)
+    done
 
-    kte="KTE.sh --DGPs $DGP $effects --n_seeds $SEEDS --kw $DGP$TAG $CROSSFIT"
-    gpu results/KTE/ecalibration_$DGP$TAG.pkl $kte --exp calibration --n_list $SMALL --u_scales $CONFOUNDING
-    gpu results/KTE/e1_$DGP$TAG.pkl $kte --exp 1 --u_scales $U --n_list $LARGE --KRR_rates 1 0.1          # rate 1 is the well-specified baseline for all four
-    gpu results/KTE/e2_$DGP$TAG.pkl $kte --exp 2 --u_scales $U --n_list $LARGE --KRR_rates 0.1 --prop_rates 0.5
-    gpu results/KTE/e3_$DGP$TAG.pkl $kte --exp 3 --u_scales $U --n_list $LARGE --prop_rates 0.5
-    gpu results/KTE/e4_$DGP$TAG.pkl $kte --exp 4 --u_scales $U --n_list $LARGE --KRR_rates 0.1 --prop_rates 0.5
+    kte="KTE.sh --DGPs $DGP $effects --n_seeds $SEEDS $CROSSFIT"
+    gpu results/KTE/ecalibration_$DGP$TAG.pkl $kte --kw $DGP$TAG --exp calibration --n_list $SMALL --u_scales $CONFOUNDING
+    gpu results/KTE/e1_$DGP${TAG}_rate$RATE_13.pkl $kte --kw $DGP${TAG}_rate$RATE_13 --exp 1 --u_scales $U --n_list $LARGE --KRR_rates 1 $RATE_13          # rate 1 is the well-specified baseline for all four
+    gpu results/KTE/e2_$DGP${TAG}_rate$RATE_24.pkl $kte --kw $DGP${TAG}_rate$RATE_24 --exp 2 --u_scales $U --n_list $LARGE --KRR_rates $RATE_24 --prop_rates $RATE_24
+    gpu results/KTE/e3_$DGP${TAG}_rate$RATE_13.pkl $kte --kw $DGP${TAG}_rate$RATE_13 --exp 3 --u_scales $U --n_list $LARGE --prop_rates $RATE_13
+    gpu results/KTE/e4_$DGP${TAG}_rate$RATE_24.pkl $kte --kw $DGP${TAG}_rate$RATE_24 --exp 4 --u_scales $U --n_list $LARGE --KRR_rates $RATE_24 --prop_rates $RATE_24
 done

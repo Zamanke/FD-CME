@@ -25,7 +25,8 @@ def ard_median_heuristic(X:Array, max_points:int = 2000) -> Array:
     iso_ls = iso_median_heuristic(X)+1e-12
     ards_norm = jnp.linalg.norm(ards_ls)+1e-12
 
-    lengthscales = (ards_ls+1e-12) * iso_ls / ards_norm
+    # sqrt(d), so that dimensions with equal spread all get the isotropic lengthscale
+    lengthscales = (ards_ls+1e-12) * iso_ls * jnp.sqrt(X.shape[1]) / ards_norm
     return lengthscales
     
 
@@ -122,7 +123,7 @@ def cv_loss_scan(Z: Array, K_out: Array, lam: Scalar, sigma: Array,
 
 def select_lambda_cv(Z: Array, K_out: Array, sigma: Array,
                      tr_idx: list, va_idx: list,
-                     grid: Array = jnp.logspace(-6, 2, 51)):
+                     grid: Array = jnp.logspace(-3, 2, 51)):
     """Minimise cv_loss over a log grid of lambda at fixed sigma, then
     refined on a finer grid around the best point."""
     def loss(lam):
@@ -140,7 +141,7 @@ def select_lambda_cv(Z: Array, K_out: Array, sigma: Array,
 
 def fit_krr_cv(Z: Array, K_out: Array, sigma0: Array,
                nfolds: int = 5, rng_key: Array = None,
-               grid: Array = jnp.logspace(-6, 2, 51), maxiter: int = 200,
+               grid: Array = jnp.logspace(-3, 2, 51), maxiter: int = 200,
                tune_sigma: bool = True, clip: int = 100, verbose: bool = False):
     """Tune (lambda, ARD lengthscales on Z) for KRR into the RKHS of K_out by
     K-fold CV risk.

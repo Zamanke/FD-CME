@@ -22,7 +22,7 @@ from cache_propensities import DGPS, cached_checksums, check_same_data, has_effe
 from DGPs import DGP_variant
 from embeddings import KTE_KRR, KTE_nystrom
 from kernels import gaussian_kernel
-from run_convergence_experiment import (Checkpoint, _save, _scaled_lambda, check_landmarks, check_rates, landmark_sizes,
+from run_convergence_experiment import (Checkpoint, _save, check_landmarks, check_rates, landmark_sizes,
                                         rate_settings)
 
 NULLS = ["null_AM", "null_MY", "null_none"]
@@ -33,27 +33,26 @@ class KTECheckpoint(Checkpoint):
     #checkpoint allows the job to be preemptible
     _not_key = ("T", "device")
 
-def _statistic(test, data, p_a_x, p_a_mx, folds, within_halves, *, seed, kernels, lambda_m, lambda_y, clip, n_landmarks, n_landmarks_Y):
+def _statistic(test, data, p_a_x, p_a_mx, folds, within_halves, *, seed, kernels, lambda_m, lambda_y, y_rate, m_rate, clip, n_landmarks, n_landmarks_Y):
     #return the test statistic as a float using the specified methods
     kw = dict(**kernels, lambda_m=lambda_m, lambda_y=lambda_y, clip=clip, folds=folds,
-              within_halves=within_halves)
+              within_halves=within_halves, y_rate=y_rate, m_rate=m_rate)
     if test == "KRR":
         return float(KTE_KRR(*data, p_a_x, p_a_mx, **kw))
     return float(KTE_nystrom(*data, p_a_x, p_a_mx, n_landmarks=n_landmarks, n_landmarks_Y=n_landmarks_Y,
                              rng_key=jax.random.key(seed), **kw))
 
-def run_KTE_sweep(DGP, n_list, seeds, *, effect=None, null=False, u_scale=0., tests=("KRR", "nystrom"), min_n=None,
+def run_KTE_sweep(DGP, n_list, seeds, *, effect=None, null=False, u_scale=0., tests=("KRR", "nystrom"),
                   y_rate=1, m_rate=1, a_x_rate=1, a_mx_rate=1, x_method="reggbm", mx_method="reggbm", n_folds=2,
                   within_halves=False, n_landmarks=None, n_landmarks_Y=None, clip_propensities=1e-5, cache_root="propensities", checkpoint):
     """Run every (n, seed, test) for one DGP and return one row for each, with the test statistic in "T".
 
     effect, null : only recorded in the rows
-    min_n        : the n at which the learned ridge penalties are used unchanged
+    *_rate       : fit this nuisance on only the first n^rate of its n points; 1 is no misspecification
     n_landmarks, n_landmarks_Y : {n: number of landmarks} for nystrom; None for the default of landmark_sizes
     n_folds, within_halves : crossfit with n_folds folds, or with n_folds folds inside each half of the data separately
     checkpoint   : KTECheckpoint, which stores the hyperparameters and makes the job preemptible
     """
-    min_n = min(n_list) if min_n is None else min_n
     n_landmarks = n_landmarks or landmark_sizes(n_list)
     n_landmarks_Y = n_landmarks_Y or landmark_sizes(n_list)
     prop_kw = dict(u_scale=u_scale, dim=1, full=False, root=cache_root, x_method=x_method, mx_method=mx_method,
@@ -65,7 +64,7 @@ def run_KTE_sweep(DGP, n_list, seeds, *, effect=None, null=False, u_scale=0., te
         nystrom = test == "nystrom"
         return {"n": n, "seed": s, "test": test, "DGP": DGP.__name__, "effect": effect, "null": null, "u_scale": u_scale,
                 "x_method": x_method, "mx_method": mx_method, "y_rate": y_rate, "m_rate": m_rate,
-                "a_x_rate": a_x_rate, "a_mx_rate": a_mx_rate, "min_n": min_n, "n_folds": n_folds,
+                "a_x_rate": a_x_rate, "a_mx_rate": a_mx_rate, "n_folds": n_folds,
                 "n_landmarks": n_landmarks[n] if nystrom else None,
                 "n_landmarks_Y": n_landmarks_Y[n] if nystrom else None,
                 "clip_propensities": clip_propensities,
@@ -106,8 +105,7 @@ def run_KTE_sweep(DGP, n_list, seeds, *, effect=None, null=False, u_scale=0., te
                     #compute statistic as float
                     T = _statistic(test, data, props["a_x"][i], props["a_mx"][i], props["folds"], within_halves, seed=s,
                                    kernels=kernels, clip=clip_propensities,
-                                   lambda_m=_scaled_lambda(lambda_m, n, m_rate, min_n),
-                                   lambda_y=_scaled_lambda(lambda_y, n, y_rate, min_n),
+                                   lambda_m=lambda_m, lambda_y=lambda_y, y_rate=y_rate, m_rate=m_rate,
                                    n_landmarks=n_landmarks[n], n_landmarks_Y=n_landmarks_Y[n])
                     done[s, test] = {"T": T, **settings(n, s, test), "device": device.platform}
                     checkpoint.add(done[s, test])
@@ -155,11 +153,9 @@ def parse_args():
     parser.add_argument("--n_seeds", type=int, default=500, help="number of seeds to run")
     parser.add_argument("--u_scales", type=float, nargs="+", default=[0.], help="levels of unobserved confounding")
     parser.add_argument("--KRR_rates", type=float, nargs="+",
-                        help="for --exp 1, 2, 4, which require it: decay the kernel ridge regression regulariser as n^(-KRR_rate)")
+                        help="for --exp 1, 2, 4, which require it: use n^(KRR_rate) data points to fit the kernel ridge regressions")
     parser.add_argument("--prop_rates", type=float, nargs="+",
                         help="for --exp 2, 3, 4, which require it: use n^(prop_rate) data points to fit propensities")
-    parser.add_argument("--min_n", type=int, help="n at which every KRR_rate gives the same regulariser; default the smallest of "
-                        "--n_list. Set it if you split --n_list over several jobs")
     parser.add_argument("--tests", nargs="+", choices=["KRR", "nystrom"], default=["KRR", "nystrom"], help="tests to run")
     parser.add_argument("--n_folds", type=int, default=2, help="number of crossfitting folds")
     parser.add_argument("--within_halves", action="store_true", help="crossfit inside each half of the data separately, with "
@@ -213,7 +209,7 @@ def main():
         for u_scale in args.u_scales:
             for rates in args.rates:
                 rows.extend(run_KTE_sweep(config["DGP"], args.n_list, seeds, effect=config["effect"], null=config["null"],
-                                          u_scale=u_scale, tests=args.tests, min_n=args.min_n, x_method=args.x_method,
+                                          u_scale=u_scale, tests=args.tests, x_method=args.x_method,
                                           mx_method=args.mx_method, n_folds=args.n_folds, within_halves=args.within_halves,
                                           n_landmarks=args.n_landmarks, n_landmarks_Y=args.n_landmarks_Y, checkpoint=checkpoint, **rates))
 
