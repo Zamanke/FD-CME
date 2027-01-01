@@ -1,7 +1,7 @@
 #!/bin/bash
 #SBATCH --job-name=CMNIST
 #SBATCH --partition=gpu,gpu_lowp
-#SBATCH --exclude=gpu-380-[10,12-14]
+#SBATCH --exclude=gpu-380-[10,12-14],gpu-350-04
 #SBATCH --gres=gpu:1
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
