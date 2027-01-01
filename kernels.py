@@ -15,36 +15,30 @@ def _l2_norm_squared(x: Array) -> Array:
     #helper function for use in kernels
     return jnp.sum(jnp.square(x))
 
+#Inputs with at least this many columns use matrix products. Below it, differences are fast enough and more accurate
+MATMUL_MIN_DIM = 32
+
+def squared_distances(X: Array, Y: Array) -> Array:
+    """|x-y|^2 for every row x of X and y of Y, (n, m), from |x|^2 + |y|^2 - 2<x,y>. The matrix product
+    makes this faster than taking differences when d is large, e.g. for images. Use float64: rounding errors are relative
+    to |x|^2 + |y|^2"""
+    XX, YY = jnp.sum(jnp.square(X), axis=1), jnp.sum(jnp.square(Y), axis=1)
+    return jnp.maximum(XX[:, None] + YY[None, :] - 2. * X @ Y.T, 0.)
+
 class gaussian_kernel(base_kernel):
     sigma: Array
 
+    def make_distance_matrix(self, X: Array, Y: Array) -> Array:
+        if X.shape[1] < MATMUL_MIN_DIM:
+            return super().make_distance_matrix(X, Y)
+        return jnp.exp(-0.5 * squared_distances(X / self.sigma, Y / self.sigma))
+
     def __call__(self, x: Array, y: Array) -> Array:
         return jnp.exp(-0.5 * _l2_norm_squared(jnp.divide((x - y),self.sigma)))
-    
-    def grad_x(self, x: Array, y: Array) -> Array:
-        #∇_x k
-        dvec = x - y
-        r2=_l2_norm_squared(x-y)
-        inv_sigma2 = jnp.pow(self.sigma,-2)
-        kxy = self.__call__(x,y)
-        return -(jnp.multiply(dvec, inv_sigma2)) * kxy
 
-    def grad_y(self, x: Array, y: Array) -> Array:
-        #∇_y k
-        dvec = x - y
-        r2=_l2_norm_squared(x-y)
-        inv_sigma2 = jnp.pow(self.sigma,-2)
-        kxy = self.__call__(x,y)
-        return +(jnp.multiply(dvec, inv_sigma2)) * kxy
-
-    def grad_xy(self, x: Array, y: Array) -> Array:
-        #∇_x ∇_y k
-        r2=_l2_norm_squared(x-y)
-        d = x.shape[0]
-        inv_sigma2 = 1.0 / (self.sigma * self.sigma)
-        inv_sigma4 = inv_sigma2 * inv_sigma2
-        kxy = self.__call__(x,y)
-        return (d * inv_sigma2 - r2 * inv_sigma4) * kxy
+    def gradient_factor(self, K: Array) -> Array:
+        #c in ∇_x k(x,y) = c * (y-x)/sigma^2, from the kernel values K = k(x,y). Kernels need this for the MMD flow
+        return K
 
 class IMQ_kernel(base_kernel):
     sigma: Array
@@ -53,19 +47,32 @@ class IMQ_kernel(base_kernel):
         #k(x,y) = (1 + 0.1^(−2)|x−y|^2)^(-1/2)
         l2=_l2_norm_squared(x-y)
         return jnp.power((1.+0.1**(-2)*l2),-0.5)
-    
-    def grad_x(self, x: Array, y: Array) -> Array:
-        #∇_x k =  -(0.1^(−2))(x−y)*(1 + 0.1^(−2)|x−y|^2)^(-3/2)
-        l2=_l2_norm_squared(x-y)
-        return -1.*0.1**(-2)*(x-y)*jnp.power((1.+0.1**(-2)*l2),-1.5)
 
-    def grad_y(self, x: Array, y: Array) -> Array:
-        #∇_y k =  (0.1^(−2))(x−y)*(1 + 0.1^(−2)|x−y|^2)^(-3/2)
-        l2=_l2_norm_squared(x-y)
-        return 0.1**(-2)*(x-y)*jnp.power((1.+0.1**(-2)*l2),-1.5)
+class scaled_IMQ_kernel(base_kernel):
+    """k(x,y) = (1 + |(x-y)/sigma|^2/2)^(-1/2). Unlike IMQ_kernel it uses sigma, so it adapts to the scale of Y.
+    For the median heuristic use iso_median_heuristic, as for gaussian_kernel: with c = sqrt(2)*sigma this kernel is
+    (1 + |x-y|^2/c^2)^(-1/2), and iso_median_heuristic makes c the median pairwise distance."""
+    sigma: Array
 
-    def grad_xy(self, x: Array, y: Array) -> Array:
-        #∇_x ∇_y k = d * 0.1^(-2)*(1 + 0.1^(−2)|x−y|^2)^(-3/2) - 3*0.1^(-4)(1 + 0.1^(−2)|x−y|^2)^(-5/2)
-        d = x.shape[0]
-        l2=_l2_norm_squared(x-y)
-        return d * 0.1**(-2)*jnp.power((1.+0.1**(-2)*l2),-1.5) - 3*0.1**(-4)*l2*jnp.power((1.+0.1**(-2)*l2),-2.5)
+    def __call__(self, x: Array, y: Array) -> Array:
+        return (1. + 0.5 * _l2_norm_squared((x - y) / self.sigma)) ** -0.5
+
+    def make_distance_matrix(self, X: Array, Y: Array) -> Array:
+        return (1. + 0.5 * squared_distances(X / self.sigma, Y / self.sigma)) ** -0.5
+
+    def gradient_factor(self, K: Array) -> Array:
+        return 0.5 * K**3
+
+class riesz_kernel(base_kernel):
+    """k(x,y) = -|x-y|, whose MMD is the energy distance. Only valid between embeddings of equal total mass."""
+    sigma: Array = 1.
+
+    def __call__(self, x: Array, y: Array) -> Array:
+        return -jnp.sqrt(_l2_norm_squared(x - y))
+
+    def make_distance_matrix(self, X: Array, Y: Array) -> Array:
+        return -jnp.sqrt(squared_distances(X, Y))
+
+    def gradient_factor(self, K: Array) -> Array:
+        #1/|x-y|, but 0 for points at the same place, where the kernel has no gradient
+        return jnp.where(K < -1e-6, -1. / jnp.minimum(K, -1e-6), 0.)

@@ -1,3 +1,4 @@
+import warnings
 import jax
 import optax
 import jax.numpy as jnp
@@ -7,7 +8,7 @@ import numpy as np
 from functools import partial
 from typing import Any, Callable, Type, Optional
 from typing_extensions import TypeAlias, Self
-from utils import Array, Scalar, base_kernel
+from utils import Array, Learner, Scalar, base_kernel
 
 class mmd_fixed_target:
     #based on MMD gradient flow implementation from https://github.com/hudsonchen/DrMMD/blob/main/kwgflows/divergences/mmd.py
@@ -71,10 +72,15 @@ class mmd_dr_embedding:
         third_term = K_YY
         return first_term.mean() - second_term.mean() + third_term.mean()
 
+def _warn_ksd():
+    warnings.warn("KSD and KSD_dr do not work at the moment and need to be rewritten: their loss needs grad_x, grad_y and "
+                  "grad_xy methods, which the kernels in kernels.py no longer have", stacklevel=3)
+
 class KSD_dr:
-    #KSD between distribution and counterfactual mean embedding
+    #KSD between distribution and counterfactual mean embedding. DOES NOT WORK until it is rewritten, see _warn_ksd
     #if using plugin estimator, set dr and X_te to be array of zeros
     def __init__(self, distribution:Learner, kernel:base_kernel, dr:Array, EIF:Array):
+        _warn_ksd()
         self.kernel = kernel
         self.distribution = distribution
         self.dr = dr# / dr.shape[0]
@@ -116,8 +122,9 @@ class KSD_dr:
         return first_term.mean()
 
 class KSD:
-    #KSD between distribution and sample X
+    #KSD between distribution and sample X. DOES NOT WORK until it is rewritten, see _warn_ksd
     def __init__(self, distribution:Learner, kernel:base_kernel):
+        _warn_ksd()
         self.kernel = kernel
         self.distribution = distribution
 

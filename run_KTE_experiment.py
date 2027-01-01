@@ -22,21 +22,28 @@ from cache_propensities import DGPS, cached_checksums, check_same_data, has_effe
 from DGPs import DGP_variant
 from embeddings import KTE_KRR, KTE_nystrom
 from kernels import gaussian_kernel
+from KRR_utils import iso_median_heuristic
 from run_convergence_experiment import (Checkpoint, _save, check_landmarks, check_rates, landmark_sizes,
                                         rate_settings)
 
-NULLS = ["null_AM", "null_MY", "null_none"]
-ALTERNATIVES = ["mean", "variance", "skewness", "kurtosis"]
+IMAGES = ["cmnist_scalar", "cmnist_image"]
+NULLS = ["null_AM", "null_MY", "null_none"] + [name for name in DGPS if name.startswith("cmnist") and "_null_" in name]
+ALTERNATIVES = ["mean", "variance", "skewness", "kurtosis"] + IMAGES
 EXPERIMENTS = ["calibration", "power", "confounding", "1", "2", "3", "4"]
 
 class KTECheckpoint(Checkpoint):
     #checkpoint allows the job to be preemptible
     _not_key = ("T", "device")
 
-def _statistic(test, data, p_a_x, p_a_mx, folds, within_halves, *, seed, kernels, lambda_m, lambda_y, y_rate, m_rate, clip, n_landmarks, n_landmarks_Y):
+def _statistic(test, data, p_a_x, p_a_mx, folds, within_halves, *, seed, kernels, lambda_m, lambda_y, y_rate, m_rate, clip,
+               n_landmarks, n_landmarks_Y, isotropic=False):
     #return the test statistic as a float using the specified methods
     kw = dict(**kernels, lambda_m=lambda_m, lambda_y=lambda_y, clip=clip, folds=folds,
               within_halves=within_halves, y_rate=y_rate, m_rate=m_rate)
+    if isotropic:
+        #the ARD heuristic of the default kY needs too much memory for images. Like the default, use only the last n points
+        n = data[3].shape[0] // 2
+        kw["kY"] = gaussian_kernel(iso_median_heuristic(data[3][n:], max_points=2000))
     if test == "KRR":
         return float(KTE_KRR(*data, p_a_x, p_a_mx, **kw))
     return float(KTE_nystrom(*data, p_a_x, p_a_mx, n_landmarks=n_landmarks, n_landmarks_Y=n_landmarks_Y,
@@ -44,13 +51,15 @@ def _statistic(test, data, p_a_x, p_a_mx, folds, within_halves, *, seed, kernels
 
 def run_KTE_sweep(DGP, n_list, seeds, *, effect=None, null=False, u_scale=0., tests=("KRR", "nystrom"),
                   y_rate=1, m_rate=1, a_x_rate=1, a_mx_rate=1, x_method="reggbm", mx_method="reggbm", n_folds=2,
-                  within_halves=False, n_landmarks=None, n_landmarks_Y=None, clip_propensities=1e-5, cache_root="propensities", checkpoint):
+                  within_halves=False, n_landmarks=None, n_landmarks_Y=None, clip_propensities=1e-5, cache_root="propensities",
+                  isotropic=False, checkpoint):
     """Run every (n, seed, test) for one DGP and return one row for each, with the test statistic in "T".
 
     effect, null : only recorded in the rows
     *_rate       : fit this nuisance on only the first n^rate of its n points; 1 is no misspecification
     n_landmarks, n_landmarks_Y : {n: number of landmarks} for nystrom; None for the default of landmark_sizes
     n_folds, within_halves : crossfit with n_folds folds, or with n_folds folds inside each half of the data separately
+    isotropic    : one lengthscale per variable instead of one per column, see learn_hyperparams. Needed for images
     checkpoint   : KTECheckpoint, which stores the hyperparameters and makes the job preemptible
     """
     n_landmarks = n_landmarks or landmark_sizes(n_list)
@@ -86,7 +95,7 @@ def run_KTE_sweep(DGP, n_list, seeds, *, effect=None, null=False, u_scale=0., te
             #load checksums for data the propensities were fitted on
             cached = cached_checksums(DGP, n, **prop_kw)
             if kernels is None:
-                lambda_m, lambda_y, *sigmas = checkpoint.get_params(DGP, 1, u_scale)
+                lambda_m, lambda_y, *sigmas = checkpoint.get_params(DGP, 1, u_scale, isotropic=isotropic)
                 kernels = {k: gaussian_kernel(s) for k, s in zip(("kA", "kM", "kX", "kA_m", "kX_m"), sigmas)}
 
         for i, s in enumerate(todo):
@@ -106,7 +115,7 @@ def run_KTE_sweep(DGP, n_list, seeds, *, effect=None, null=False, u_scale=0., te
                     T = _statistic(test, data, props["a_x"][i], props["a_mx"][i], props["folds"], within_halves, seed=s,
                                    kernels=kernels, clip=clip_propensities,
                                    lambda_m=lambda_m, lambda_y=lambda_y, y_rate=y_rate, m_rate=m_rate,
-                                   n_landmarks=n_landmarks[n], n_landmarks_Y=n_landmarks_Y[n])
+                                   n_landmarks=n_landmarks[n], n_landmarks_Y=n_landmarks_Y[n], isotropic=isotropic)
                     done[s, test] = {"T": T, **settings(n, s, test), "device": device.platform}
                     checkpoint.add(done[s, test])
 
@@ -170,6 +179,8 @@ def parse_args():
 
     # find mistakes now rather than after hours of computation
     check_rates(parser, args.exp, args.KRR_rates, args.prop_rates)
+    if args.n_folds < 2:
+        parser.error("--n_folds: the test needs at least 2 folds")
     nystrom = "nystrom" in args.tests
     args.n_landmarks = check_landmarks(parser, "--n_landmarks", args.n_list, args.n_landmarks, nystrom)
     args.n_landmarks_Y = check_landmarks(parser, "--n_landmarks_Y", args.n_list, args.n_landmarks_Y, nystrom)
@@ -211,7 +222,8 @@ def main():
                 rows.extend(run_KTE_sweep(config["DGP"], args.n_list, seeds, effect=config["effect"], null=config["null"],
                                           u_scale=u_scale, tests=args.tests, x_method=args.x_method,
                                           mx_method=args.mx_method, n_folds=args.n_folds, within_halves=args.within_halves,
-                                          n_landmarks=args.n_landmarks, n_landmarks_Y=args.n_landmarks_Y, checkpoint=checkpoint, **rates))
+                                          n_landmarks=args.n_landmarks, n_landmarks_Y=args.n_landmarks_Y,
+                                          isotropic="cmnist" in config["name"], checkpoint=checkpoint, **rates))
 
     df = pd.DataFrame(rows)
     meta = {k: v for k, v in vars(args).items() if k != "configs"}

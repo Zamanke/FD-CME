@@ -106,12 +106,13 @@ class Checkpoint:
         self._append({"row": row})
         self.rows[self._key(row)] = row
 
-    def get_params(self, DGP, dim, u_scale):
+    def get_params(self, DGP, dim, u_scale, isotropic=False, n=3000):
         #either retrieve or learn hyperparameters for this DGP
-        key = (DGP.__name__, dim, u_scale)
+        key = (DGP.__name__, dim, u_scale) + (("isotropic", n) if isotropic else ())
         if key not in self.params:
-            A, M, X, Y = DGP(3000, seed=1002, dim=dim, gt=False, u_scale=u_scale)
-            params = learn_hyperparams(A, M, X, Y, subsample=False, verbose=False, separate_cme_lengthscales=True)
+            A, M, X, Y = DGP(n, seed=1002, dim=dim, gt=False, u_scale=u_scale)
+            params = learn_hyperparams(A, M, X, Y, subsample=False, verbose=False, separate_cme_lengthscales=True,
+                                       isotropic=isotropic)
             params = [q.tolist() for q in params]
             self._append({"params_key": key, "params": params})
             self.params[key] = params

@@ -10,6 +10,9 @@ figures/*
 logs/*
 !logs/.gitkeep
 
+# Downloaded datasets and trained encoders
+/data/
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]
