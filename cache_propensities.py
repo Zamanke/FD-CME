@@ -17,6 +17,7 @@ import argparse
 from joblib import Parallel, delayed
 from DGPs import (DGP_univariate, DGP_binary, DGP_null_AM, DGP_null_MY, DGP_null_none,
                   DGP_mean, DGP_variance, DGP_skewness, DGP_kurtosis, DGP_variant)
+from image_DGPs import DGP_cmnist_scalar, DGP_cmnist_image
 
 #warn when a propensity model is fitted on fewer points than this: cross-validation is unreliable and can crash
 MIN_FIT = 16
@@ -27,7 +28,11 @@ SAVE_EVERY = 50
 #DGPs available from the command line
 DGPS = {"univariate": DGP_univariate, "binary": DGP_binary,
         "null_AM": DGP_null_AM, "null_MY": DGP_null_MY, "null_none": DGP_null_none,
-        "mean": DGP_mean, "variance": DGP_variance, "skewness": DGP_skewness, "kurtosis": DGP_kurtosis}
+        "mean": DGP_mean, "variance": DGP_variance, "skewness": DGP_skewness, "kurtosis": DGP_kurtosis,
+        "cmnist_scalar": DGP_cmnist_scalar, "cmnist_image": DGP_cmnist_image}
+#the null hypotheses of the image DGPs, e.g. cmnist_image_null_MY
+DGPS.update({f"{name}_null_{null}": DGP_variant(DGPS[name], null=null)
+             for name in ("cmnist_scalar", "cmnist_image") for null in ("MY", "AM", "none")})
 
 def has_effect(DGP):
     """Whether the DGP takes an effect size that has not been fixed with DGP_variant(DGP, effect=...)"""
@@ -54,12 +59,20 @@ def _prop_paths(root, DGP, n, *, dim, u_scale, x_method, mx_method, a_x_rate, a_
 
     'cf' means crossfit, 'full' means learn and predict on the same data, and 'use_m' is whether the model's features include M (features (X, M)) or not (features X)
     With n_folds > 2 or within_halves there are only the two crossfit models, in files of their own.
+    With n_folds = 1 there is no sample splitting: both models are 'full', and 'a_x' is the file that 'a_x_full' otherwise uses.
     full=False leaves out 'a_x_full', which only the plug-in estimator needs.
     """
     N = n if within_halves else 2 * n           # points that are split into n_folds folds
-    if not 2 <= n_folds <= N:
-        raise ValueError(f"n_folds must be between 2 and {N}")
+    min_folds = 2 if within_halves else 1
+    if not min_folds <= n_folds <= N:
+        raise ValueError(f"n_folds must be between {min_folds} and {N}")
     d = _prop_dir_name(root, DGP, n, dim, u_scale)
+    if n_folds == 1:
+        n_ax, n_amx = round(N ** a_x_rate), round(N ** a_mx_rate)
+        return {
+            "a_x":  (d / f"a_x_full__{x_method}__fit{n_ax}.npy",x_method,n_ax,"full",False),
+            "a_mx": (d / f"a_mx_full__{mx_method}__fit{n_amx}.npy",mx_method,n_amx,"full",True),
+        }
     if n_folds > 2 or within_halves:
         cf = f"cf{n_folds}" + ("within" if within_halves else "")
         n_tr = N - -(-N // n_folds)     # points outside the largest fold, so that every fold has this many
@@ -190,6 +203,7 @@ def save_propensities(DGP, n, seeds, *, root="propensities", dim=1, u_scale=0.,
 
     n_folds > 2 caches K-fold out-of-fold predictions for the folds fold_labels(n, n_folds).
     They are stored next to the two-fold files, which are not touched.
+    n_folds = 1 caches models fitted and evaluated on all 2n points. The KTE needs crossfitting, so it does not accept these.
     within_halves=True crossfits inside each half of the data separately, with n_folds folds in each.
     full=False skips 'a_x_full', which the KTE does not use.
 
@@ -262,14 +276,15 @@ def load_propensities(DGP, n:int, seeds:list, *, root="propensities", dim=1, u_s
     For S=len(seeds), returns
         n_folds=2 : {'a_x': (S, 2, n, 2), 'a_mx': (S, 2, n, 2), 'a_x_full': (S, 2n, 2), 'folds': None}
         n_folds>2 or within_halves : {'a_x': (S, 2n, 2), 'a_mx': (S, 2n, 2), 'folds': (2n,) numpy array of fold labels}
-    without 'a_x_full' if full=False. In both cases KTE_KRR and KTE_nystrom take out['a_x'][i], out['a_mx'][i], folds=out['folds'], within_halves=within_halves.
+        n_folds=1 : as for n_folds>2, with a single fold label
+    without 'a_x_full' if full=False. For n_folds>1 KTE_KRR and KTE_nystrom take out['a_x'][i], out['a_mx'][i], folds=out['folds'], within_halves=within_halves.
     Enable jax_enable_x64 first, or jnp.asarray downcasts to float32.
     """
     seeds = [int(s) for s in seeds]
     paths = _prop_paths(root, DGP, n, dim=dim, u_scale=u_scale, x_method=x_method,
                         mx_method=mx_method, a_x_rate=a_x_rate, a_mx_rate=a_mx_rate, n_folds=n_folds,
                         within_halves=within_halves, full=full)
-    out = {"folds": fold_labels(n, n_folds, within_halves) if n_folds > 2 or within_halves else None}
+    out = {"folds": None if n_folds == 2 and not within_halves else fold_labels(n, n_folds, within_halves)}
     for key, (path, *_) in paths.items():
         meta = json.loads(_meta_path(path).read_text())
         pos = {s: i for i, s in enumerate(meta["seeds"])}
@@ -299,6 +314,19 @@ def check_same_data(cached, DGP, n, seed, A, M, X):
     if any(sums[seed] != now[use_m][seed] for use_m, sums in cached.values()):
         raise RuntimeError(f"{DGP.__name__}, n={n}, seed={seed}: the cached propensities were fitted on different data. "
                            "Run cache_propensities.py again, which refits only what has changed")
+
+def get_propensities(DGP, n, seed, data, *, root="propensities", dim=1, u_scale=0., x_method="reggbm", mx_method="reggbm",
+                     a_x_rate=1., a_mx_rate=1., n_folds=2, within_halves=False, full=True):
+    """load_propensities for one seed, after checking that they were fitted on data = (A, M, X, Y) or (A, M, X).
+    Returns the same dictionary without the axis for the seeds. Generate data on the CPU: a GPU can round differently"""
+    kw = dict(root=root, dim=dim, u_scale=u_scale, x_method=x_method, mx_method=mx_method, a_x_rate=a_x_rate,
+              a_mx_rate=a_mx_rate, n_folds=n_folds, within_halves=within_halves, full=full)
+    cached = cached_checksums(DGP, n, **kw)
+    if any(seed not in sums for _, sums in cached.values()):
+        raise KeyError(f"{DGP.__name__}, n={n}, seed={seed}: propensities not cached; run cache_propensities.py first")
+    check_same_data(cached, DGP, n, seed, *data[:3])
+    props = load_propensities(DGP, n, [seed], **kw)
+    return {k: p if k == "folds" else p[0] for k, p in props.items()}
 
 def _missing_propensities(configs, n_list, n_seeds, u_scales, prop_rates, *, x_method, mx_method, root="propensities",
                           dim=1, n_folds=2, within_halves=False, full=True):
@@ -348,7 +376,7 @@ def parse_args():
     parser.add_argument("--mx_method", type=str, default='reggbm', help="propensity estimation method for p(a|m,x)")
     parser.add_argument("--a_x_rate", type=float, default=1, help="use n^(a_x_rate) data points to fit p(a|x)")
     parser.add_argument("--a_mx_rate", type=float, default=1, help="use n^(a_mx_rate) data points to fit p(a|m,x)")
-    parser.add_argument("--n_folds", type=int, default=2, help="number of crossfitting folds")
+    parser.add_argument("--n_folds", type=int, default=2, help="number of crossfitting folds; 1 to fit and predict on all the data")
     parser.add_argument("--within_halves", action="store_true",
                     help="crossfit inside each half of the data separately, with --n_folds folds in each. Only for the KTE experiments, "
                          "and needs --no_full")
