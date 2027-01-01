@@ -8,12 +8,12 @@ All of them share the structure
     X ~ N(0,1),  U ~ u_scale*N(0,1),  A ~ Bernoulli(sigmoid(0.5*X + U)),
     M = 0.5*X + W_A,
     Y = m_to_y*M + 0.5*X + 0.5*(U + e)/sqrt(1 + u_scale^2),  e ~ N(0,1),
-and differ only in the law of W_A (how A affects M) and in m_to_y (whether M affects Y).
+and differ only in how A affects M and in whether M affects Y.
 
 - U affects A and Y but not M, so the front door criterion holds for every u_scale; u_scale=0 is no unobserved confounding.
 - (U + e)/sqrt(1 + u_scale^2) is N(0,1) for every u_scale, so the law of Y(a0), and hence the true effect, does not depend
   on u_scale. Changes in power along u_scale are therefore due to confounding, not to a noisier outcome.
-- W_a has full support with E[(p(m|a0,x)/p(m|a,x))^2] finite, as the density ratios in the EIF require.
+- W_a has full support with E[(p(m|a0,x)/p(m|a,x))^2] finite, as required by the density ratios in the one-step estimator.
 - W_a is independent of (X,U,e), so Y(1) and Y(0) differ in exactly the cumulants in which W_1 and W_0 differ.
 """
 
@@ -47,7 +47,7 @@ def _mixture_noise(locations, base, tilt, effect):
     locations,base,tilt=jnp.array(locations),jnp.array(base),jnp.array(tilt)
     def noise(key,A):
         key_k,key_e=jax.random.split(key)
-        weights=base+effect*(2*A-1)*tilt                          #(n,number of components)
+        weights=base+effect*(2*A-1)*tilt #(n,number of components)
         k=(jax.random.uniform(key_k,shape=A.shape)>jnp.cumsum(weights,axis=1)[:,:-1]).sum(axis=1)
         return locations[k][:,None]+0.5*jax.random.normal(key_e,shape=A.shape)
     return noise
@@ -89,7 +89,7 @@ def DGP_variant(DGP, **kwargs):
     The propensity cache is keyed by __name__, so each variant gets its own cache entry."""
     def variant(n, **kw):
         return DGP(n, **{**kwargs, **kw})
-    variant.__name__=DGP.__name__+"".join(f"_{k}{v:g}" for k,v in sorted(kwargs.items()))
+    variant.__name__=DGP.__name__+"".join(f"_{k}{v}" if isinstance(v,str) else f"_{k}{v:g}" for k,v in sorted(kwargs.items()))
     variant.DGP,variant.fixed=DGP,kwargs
     return variant
 
