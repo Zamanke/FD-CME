@@ -207,8 +207,8 @@ def group_probabilities(X, policy, n_bands, u_scale=3.):
 
         V ~ N(0,1),  A ~ Bernoulli(sigmoid(0.8 age + 0.4 sex + 0.3 z + u_scale V)),
         M ~ N(TAR_SHIFT (2A-1) + 0.1 age, 1) restricted to [-TAR_LIMIT, TAR_LIMIT],
-        E ~ Bernoulli(sigmoid(2.2M + 0.4 age + 0.3 z + 0.8V)),
-        H ~ Bernoulli(sigmoid(2V + 0.3 age + 0.3 z))
+        E ~ Bernoulli(sigmoid(-1.5 + 2.2M + age + 0.3 z + 0.8V)),
+        H ~ Bernoulli(sigmoid(-1.5 + 2V + age + 0.3 z))
     where age is the band scaled to [-1,1], sex is -1 or 1 and z is the centred BMI band or view.
     M is the tar. Its limits keep the front door weights p(M|a',X) / p(M|a,X) bounded.
 
@@ -227,12 +227,12 @@ def group_probabilities(X, policy, n_bands, u_scale=3.):
     p_a1 = sigmoid(0.8 * age + 0.4 * sex + 0.3 * z + u_scale * V) if policy == "observed" else np.full((len(X), V.size), float(policy))
     tar, w_tar = np.polynomial.legendre.leggauss(60)
     tar, w_tar = TAR_LIMIT * tar, TAR_LIMIT * w_tar
-    e1_given_tar = sigmoid(2.2 * tar + 0.4 * age[..., None] + 0.3 * z[..., None] + 0.8 * V[..., None])
+    e1_given_tar = sigmoid(-1.5 + 2.2 * tar + age[..., None] + 0.3 * z[..., None] + 0.8 * V[..., None])
     def p_e1(a):
         density = w_tar * np.exp(-0.5 * (tar - TAR_SHIFT * (2 * a - 1) - 0.1 * age) ** 2)
         return (e1_given_tar * (density / density.sum(axis=1, keepdims=True))[:, None]).sum(axis=-1)
     e1 = p_a1 * p_e1(1) + (1. - p_a1) * p_e1(0)
-    h1 = sigmoid(2. * V + 0.3 * age + 0.3 * z)
+    h1 = sigmoid(-1.5 + 2. * V + age + 0.3 * z)
     return np.stack([np.stack([((e1 if e else 1. - e1) * (h1 if h else 1. - h1) * w).sum(axis=1) for h in (0, 1)], axis=1)
                      for e in (0, 1)], axis=1)
 
@@ -312,10 +312,10 @@ def parse_args():
     parser.add_argument("--cxr_dir", required=True, help="directory with the metadata and label files of MIMIC-CXR-JPG")
     parser.add_argument("--mimiciv_dir", required=True, help="directory with the MIMIC-IV tables patients and omr, or with hosp/ in it")
     parser.add_argument("--reports", help="mimic-cxr-reports.zip or .tar.gz")
-    parser.add_argument("--age_bands", type=int, nargs="+", default=[40, 50, 60, 70, 80], help="where each age band after the first starts")
+    parser.add_argument("--age_bands", type=int, nargs="+", default=[50, 60, 70, 80], help="where each age band after the first starts")
     parser.add_argument("--bmi_bands", type=float, nargs="+", default=[25, 30], help="where each BMI band after the first starts")
     parser.add_argument("--bmi_window", type=int, default=365, help="most days between the X-ray and the BMI")
-    parser.add_argument("--n_obs", type=int, default=20000, help="observed outcomes in the DGP (2n)")
+    parser.add_argument("--n_obs", type=int, default=5000, help="observed outcomes in the DGP (2n)")
     parser.add_argument("--n_ref", type=int, default=2000, help="draws from the truth, for each of Y(0) and Y(1)")
     parser.add_argument("--u_scale", type=float, default=3., help="level of unobserved confounding")
     parser.add_argument("--check_severity", type=int, default=0, metavar="N",
