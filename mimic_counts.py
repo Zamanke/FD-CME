@@ -3,13 +3,13 @@
 In that DGP, each outcome is a real frontal X-ray drawn from the group that matches (E, H, X):
     E : pleural effusion, caused by the mediator
     H : cardiomegaly, caused by the unobserved confounder
-    X : observed covariates, which are age band and sex, with or without BMI band or view (AP/PA)
+    X : observed covariates, which are age band and sex
 This script joins the label files to MIMIC-IV, counts the studies and patients in every group and compares them with the
 number that the DGP would need (see group_probabilities, whose coefficients are provisional).
 
 Files needed, as .csv or .csv.gz:
     --cxr_dir     : mimic-cxr-2.0.0-metadata, mimic-cxr-2.0.0-chexpert and mimic-cxr-2.0.0-negbio, from MIMIC-CXR-JPG
-    --mimiciv_dir : patients and omr, from the hosp module of MIMIC-IV (either in this directory or in its hosp/ subdirectory)
+    --mimiciv_dir : patients, from the hosp module of MIMIC-IV (either in this directory or in its hosp/ subdirectory)
     --reports     : optional, mimic-cxr-reports.zip (or .tar.gz) from MIMIC-CXR, to find the sizes of the effusions
 
     python mimic_counts.py --cxr_dir /path/to/mimic-cxr-jpg --mimiciv_dir /path/to/mimiciv/3.1 --reports /path/to/mimic-cxr-reports.zip
@@ -37,9 +37,7 @@ from scipy.sparse.csgraph import maximum_flow
 
 LABELS = {"E": "Pleural Effusion", "H": "Cardiomegaly"}
 RULES = ("explicit", "unmentioned H", "unmentioned")
-COVARIATES = {"age+sex": ["age_band", "sex"], "age+sex+BMI": ["age_band", "sex", "bmi_band"],
-              "age+sex+view": ["age_band", "sex", "view"]}
-BMI_WINDOWS = (90, 365, 1095) #days between the X-ray and the BMI, for the coverage table
+COVARIATES = ["age_band", "sex"]
 TAR_SHIFT = 0.625 #smoking moves the mean of the tar from -TAR_SHIFT to TAR_SHIFT, in SDs, before the limits are applied
 TAR_LIMIT = 2. #the tar lies in [-TAR_LIMIT, TAR_LIMIT]
 MIN_COUNT = 10 #smaller counts are not shown
@@ -56,19 +54,24 @@ def find_file(directory, stem):
                 return folder / (stem + suffix)
     raise FileNotFoundError(f"{stem}.csv.gz is not in {directory} or {Path(directory) / 'hosp'}")
 
-def read_studies(cxr_dir):
-    """One row per study with a frontal image: subject_id, study_id, view, date. returns: studies, {step: (images, studies, patients)}"""
+def read_studies(cxr_dir, view="any"):
+    """One row per study with a frontal image: subject_id, study_id, dicom_id, view, date.
+    view: "AP" or "PA" to use only those images, or "any" for the PA image of a study if it has one and the AP image otherwise
+    returns: studies, {step: (images, studies, patients)}"""
     images = pd.read_csv(find_file(cxr_dir, "mimic-cxr-2.0.0-metadata"),
                          usecols=["dicom_id", "subject_id", "study_id", "ViewPosition", "StudyDate"])
     size = lambda d: (len(d), d.study_id.nunique(), d.subject_id.nunique())
     flow = {"all images": size(images)}
     images = images[images.ViewPosition.isin(["AP", "PA"])]
     flow["frontal images"] = size(images)
-    #use the PA image if a study has both, and always the same one if it has several
+    if view != "any":
+        images = images[images.ViewPosition == view]
+        flow[f"{view} images"] = size(images)
+    #always the same image if a study has several
     studies = images.sort_values(["ViewPosition", "dicom_id"], ascending=[False, True]).drop_duplicates("study_id")
     studies = studies.rename(columns={"ViewPosition": "view"})
     studies["date"] = pd.to_datetime(studies.StudyDate.astype(str), format="%Y%m%d")
-    return studies[["subject_id", "study_id", "view", "date"]], flow
+    return studies[["subject_id", "study_id", "dicom_id", "view", "date"]], flow
 
 def read_labels(cxr_dir):
     """{E,H}_{chexpert,negbio}, each 1, 0, -1 (uncertain) or nan (not mentioned), by study_id"""
@@ -87,22 +90,20 @@ def add_demographics(studies, mimiciv_dir, age_bands):
     studies["age_band"] = band(studies.age, [18, *age_bands])
     return studies.rename(columns={"gender": "sex"}).drop(columns=["anchor_age", "anchor_year"])
 
-def read_bmi(mimiciv_dir, subjects):
-    """Every plausible BMI of these patients: subject_id, bmi_date, bmi"""
-    chunks = pd.read_csv(find_file(mimiciv_dir, "omr"), usecols=["subject_id", "chartdate", "result_name", "result_value"],
-                         dtype={"result_value": str}, chunksize=10**6)
-    bmi = pd.concat([c[c.result_name.isin(["BMI (kg/m2)", "BMI"]) & c.subject_id.isin(subjects)] for c in chunks])
-    bmi = pd.DataFrame({"subject_id": bmi.subject_id, "bmi_date": pd.to_datetime(bmi.chartdate),
-                        "bmi": pd.to_numeric(bmi.result_value, errors="coerce")})
-    return bmi[bmi.bmi.between(10, 80)]
-
-def add_bmi(studies, bmi, bmi_bands, window):
-    """The BMI measured closest to the X-ray. bmi_days is how far apart they are, and bmi_band is nan if it is over window"""
-    studies = pd.merge_asof(studies.sort_values("date"), bmi.sort_values("bmi_date"), left_on="date", right_on="bmi_date",
-                            by="subject_id", direction="nearest")
-    studies["bmi_days"] = (studies.date - studies.bmi_date).abs().dt.days
-    studies["bmi_band"] = band(studies.bmi, [0, *bmi_bands]).where(studies.bmi_days <= window)
-    return studies.drop(columns="bmi_date")
+def load_studies(cxr_dir, mimiciv_dir, age_bands, view="any"):
+    """The studies of adults with a frontal image, their demographics and their labels, one row per study.
+    returns: studies, {step: (images, studies, patients)}"""
+    studies, flow = read_studies(cxr_dir, view)
+    studies = add_demographics(studies, mimiciv_dir, age_bands)
+    step = lambda d: (None, len(d), d.subject_id.nunique())
+    flow["one frontal image per study"] = (len(studies), *step(studies)[1:])
+    studies = studies[studies.sex.notna()]
+    flow["patient is in MIMIC-IV"] = (len(studies), *step(studies)[1:])
+    studies = studies[studies.age_band.notna()]
+    flow["aged 18 or over"] = (len(studies), *step(studies)[1:])
+    studies = studies.merge(read_labels(cxr_dir), on="study_id", how="inner", validate="one_to_one")
+    flow["has labels"] = (len(studies), *step(studies)[1:])
+    return studies, flow
 
 def band(x, edges):
     """Index of the band [edges[k], edges[k+1]) that x is in. The last band has no upper limit. nan below the first edge"""
@@ -202,58 +203,55 @@ def assign_labels(studies, rule):
         out[k] = np.select([(a == 1) & (b == 1), negative], [1., 0.], np.nan)
     return studies.assign(**out)
 
-def group_probabilities(X, policy, n_bands, u_scale=3.):
+def group_probabilities(X, policy, n_age_bands, u_scale=3.):
     """P(E=e, H=h | X) in the DGP, with A as observed (policy="observed") or fixed (policy=0 or 1).
 
-        V ~ N(0,1),  A ~ Bernoulli(sigmoid(0.8 age + 0.4 sex + 0.3 z + u_scale V)),
+        V ~ N(0,1),  A ~ Bernoulli(sigmoid(0.8 age + 0.4 sex + u_scale V)),
         M ~ N(TAR_SHIFT (2A-1) + 0.1 age, 1) restricted to [-TAR_LIMIT, TAR_LIMIT],
-        E ~ Bernoulli(sigmoid(-1.5 + 2.2M + age + 0.3 z + 0.8V)),
-        H ~ Bernoulli(sigmoid(-1.5 + 2V + age + 0.3 z))
-    where age is the band scaled to [-1,1], sex is -1 or 1 and z is the centred BMI band or view.
+        E ~ Bernoulli(sigmoid(-1.5 + 2.2M + age + 0.8V)),
+        H ~ Bernoulli(sigmoid(-1.5 + 2V + age))
+    where age is the band scaled to [-1,1] and sex is -1 or 1.
     M is the tar. Its limits keep the front door weights p(M|a',X) / p(M|a,X) bounded.
 
     X : one row per covariate group. returns: (len(X), 2, 2), computed by quadrature over V and M
     """
     sigmoid = lambda t: 1. / (1. + np.exp(-t))
-    columns = list(X.columns)
-    centred = lambda c: X[c].map({"AP": 1, "PA": 0} if c == "view" else float).to_numpy(float) - (n_bands[c] - 1) / 2
-    age = (centred("age_band") / max((n_bands["age_band"] - 1) / 2, 0.5))[:, None]
+    middle = (n_age_bands - 1) / 2
+    age = ((X.age_band.to_numpy(float) - middle) / max(middle, 0.5))[:, None]
     sex = np.where(X.sex == "M", 1., -1.)[:, None]
-    z = sum((centred(c) for c in columns if c not in ("age_band", "sex")), np.zeros(len(X)))[:, None]
 
     nodes, w = np.polynomial.hermite_e.hermegauss(60)
     w = w / w.sum()
     V = nodes[None]
-    p_a1 = sigmoid(0.8 * age + 0.4 * sex + 0.3 * z + u_scale * V) if policy == "observed" else np.full((len(X), V.size), float(policy))
+    p_a1 = sigmoid(0.8 * age + 0.4 * sex + u_scale * V) if policy == "observed" else np.full((len(X), V.size), float(policy))
     tar, w_tar = np.polynomial.legendre.leggauss(60)
     tar, w_tar = TAR_LIMIT * tar, TAR_LIMIT * w_tar
-    e1_given_tar = sigmoid(-1.5 + 2.2 * tar + age[..., None] + 0.3 * z[..., None] + 0.8 * V[..., None])
+    e1_given_tar = sigmoid(-1.5 + 2.2 * tar + age[..., None] + 0.8 * V[..., None])
     def p_e1(a):
         density = w_tar * np.exp(-0.5 * (tar - TAR_SHIFT * (2 * a - 1) - 0.1 * age) ** 2)
         return (e1_given_tar * (density / density.sum(axis=1, keepdims=True))[:, None]).sum(axis=-1)
     e1 = p_a1 * p_e1(1) + (1. - p_a1) * p_e1(0)
-    h1 = sigmoid(-1.5 + 2. * V + age + 0.3 * z)
+    h1 = sigmoid(-1.5 + 2. * V + age)
     return np.stack([np.stack([((e1 if e else 1. - e1) * (h1 if h else 1. - h1) * w).sum(axis=1) for h in (0, 1)], axis=1)
                      for e in (0, 1)], axis=1)
 
-def count_groups(labelled, population, covariates, n_bands, u_scale):
+def count_groups(labelled, population, n_age_bands, u_scale):
     """Studies and patients in every (E, H, X) group, next to how often the DGP draws from it.
 
     labelled   : studies with E and H
-    population : all studies with these covariates, whose distribution of X is the one used in the DGP
+    population : all studies, whose distribution of X is the one used in the DGP
     returns    : one row per group, with the counts studies and patients (a patient can be in several groups), p_obs, the probability
                  of the group for an observed outcome, and p_ref, the sum of its probabilities for Y(0) and Y(1)
                  and the distinct pairs of a patient (numbered from 0) and a group that they have a study in, (n_pairs, 2)
     """
-    levels = [["F", "M"] if c == "sex" else ["AP", "PA"] if c == "view" else list(range(n_bands[c])) for c in covariates]
-    X = pd.DataFrame(list(product(*levels)), columns=covariates)
-    p_x = population.groupby(covariates).size().reindex(pd.MultiIndex.from_frame(X), fill_value=0).to_numpy(float)
+    X = pd.DataFrame(list(product(range(n_age_bands), ["F", "M"])), columns=COVARIATES)
+    p_x = population.groupby(COVARIATES).size().reindex(pd.MultiIndex.from_frame(X), fill_value=0).to_numpy(float)
     p_x = (p_x / p_x.sum())[:, None, None]
-    p_obs = p_x * group_probabilities(X, "observed", n_bands, u_scale)
-    p_ref = p_x * (group_probabilities(X, 0, n_bands, u_scale) + group_probabilities(X, 1, n_bands, u_scale))
+    p_obs = p_x * group_probabilities(X, "observed", n_age_bands, u_scale)
+    p_ref = p_x * (group_probabilities(X, 0, n_age_bands, u_scale) + group_probabilities(X, 1, n_age_bands, u_scale))
 
     groups = pd.concat([X.assign(E=e, H=h, p_obs=p_obs[:, e, h], p_ref=p_ref[:, e, h]) for e in (0, 1) for h in (0, 1)], ignore_index=True)
-    keys = ["E", "H", *covariates]
+    keys = ["E", "H", *COVARIATES]
     data = labelled.dropna(subset=keys).merge(groups.reset_index(names="group")[[*keys, "group"]], on=keys)
     pairs = data[["subject_id", "group"]].drop_duplicates()
     groups["studies"] = data.groupby("group").size().reindex(groups.index, fill_value=0)
@@ -310,21 +308,20 @@ class Report:
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--cxr_dir", required=True, help="directory with the metadata and label files of MIMIC-CXR-JPG")
-    parser.add_argument("--mimiciv_dir", required=True, help="directory with the MIMIC-IV tables patients and omr, or with hosp/ in it")
+    parser.add_argument("--mimiciv_dir", required=True, help="directory with the MIMIC-IV table patients, or with hosp/ in it")
     parser.add_argument("--reports", help="mimic-cxr-reports.zip or .tar.gz")
     parser.add_argument("--age_bands", type=int, nargs="+", default=[50, 60, 70, 80], help="where each age band after the first starts")
-    parser.add_argument("--bmi_bands", type=float, nargs="+", default=[25, 30], help="where each BMI band after the first starts")
-    parser.add_argument("--bmi_window", type=int, default=365, help="most days between the X-ray and the BMI")
     parser.add_argument("--n_obs", type=int, default=5000, help="observed outcomes in the DGP (2n)")
     parser.add_argument("--n_ref", type=int, default=2000, help="draws from the truth, for each of Y(0) and Y(1)")
     parser.add_argument("--u_scale", type=float, default=3., help="level of unobserved confounding")
     parser.add_argument("--check_severity", type=int, default=0, metavar="N",
                         help="save the effusion sentences of N reports, to check the sizes by hand. PRIVATE: do not share this file")
+    parser.add_argument("--view", default="any", choices=["any", "AP", "PA"],
+                        help="use only AP or only PA images. any: the PA image of a study if it has one, and the AP image otherwise")
     parser.add_argument("--kw", default="counts", help="filename keyword")
     args = parser.parse_args()
-    for name in ("age_bands", "bmi_bands"):
-        if sorted(set(getattr(args, name))) != getattr(args, name):
-            parser.error(f"--{name} must be increasing")
+    if sorted(set(args.age_bands)) != args.age_bands:
+        parser.error("--age_bands must be increasing")
     if args.age_bands[0] <= 18 or args.age_bands[-1] > 80:
         parser.error("--age_bands must be above 18, and at most 80 because MIMIC-IV does not give ages over 89")
     if args.check_severity and not args.reports:
@@ -337,18 +334,7 @@ def main():
     out = Path("results") / "MIMIC"
     out.mkdir(parents=True, exist_ok=True)
 
-    #join the tables
-    studies, flow = read_studies(args.cxr_dir)
-    studies = add_demographics(studies, args.mimiciv_dir, args.age_bands)
-    step = lambda d: (None, len(d), d.subject_id.nunique())
-    flow["one frontal image per study"] = (len(studies), *step(studies)[1:])
-    studies = studies[studies.sex.notna()]
-    flow["patient is in MIMIC-IV"] = (len(studies), *step(studies)[1:])
-    studies = studies[studies.age_band.notna()]
-    flow["aged 18 or over"] = (len(studies), *step(studies)[1:])
-    studies = studies.merge(read_labels(args.cxr_dir), on="study_id", how="inner", validate="one_to_one")
-    flow["has labels"] = (len(studies), *step(studies)[1:])
-    studies = add_bmi(studies, read_bmi(args.mimiciv_dir, studies.subject_id.unique()), args.bmi_bands, args.bmi_window)
+    studies, flow = load_studies(args.cxr_dir, args.mimiciv_dir, args.age_bands, args.view)
     if studies.empty:
         raise SystemExit("no studies are left after joining the tables: check that the files are from the right datasets\n"
                          + pd.DataFrame(flow, index=["images", "studies", "patients"]).T.to_string())
@@ -357,12 +343,9 @@ def main():
     #covariates
     rows = {"age " + name: studies.age_band == k for k, name in enumerate(band_names(args.age_bands))}
     rows.update({f"sex {s}": studies.sex == s for s in ("F", "M")})
-    rows.update({f"view {v}": studies["view"] == v for v in ("AP", "PA")})
-    rows.update({f"BMI {name} (within {args.bmi_window} days)": studies.bmi_band == k for k, name in enumerate(band_names(args.bmi_bands))})
+    rows.update({f"view {v}": studies["view"] == v for v in ("AP", "PA") if args.view in ("any", v)})
     share = lambda mask: {"studies": hide(mask.sum()), "%": f"{100 * mask.mean():.1f}", "patients": hide(studies.subject_id[mask].nunique())}
     say.table("Covariates", pd.DataFrame({k: share(v) for k, v in rows.items()}).T)
-    windows = {f"within {d} days": studies.bmi_days <= d for d in BMI_WINDOWS} | {"at any time": studies.bmi_days.notna()}
-    say.table("Studies with a BMI", pd.DataFrame({k: share(v) for k, v in windows.items()}).T)
 
     #labels
     names = {1.: "positive", 0.: "negative", -1.: "uncertain"}
@@ -385,36 +368,28 @@ def main():
             examples.to_csv(path, index=False)
             print(f"\nPRIVATE, do not share: sentences from {len(examples)} reports are in {path}")
 
-    #groups, for every definition of the labels and every set of covariates
-    n_bands = {"age_band": len(args.age_bands) + 1, "bmi_band": len(args.bmi_bands) + 1, "view": 2}
+    #groups, for every definition of the labels
     summary, tables, label_counts = [], [], {}
     for rule, (severity, keep) in product(RULES, severities.items()):
         labelled = assign_labels(studies, rule).dropna(subset=["E", "H"])
         if keep:
             labelled = labelled[(labelled.E == 0) | labelled["size"].isin(keep)]
         label_counts[rule, severity] = {f"E={e}, H={h}": hide(((labelled.E == e) & (labelled.H == h)).sum()) for e in (0, 1) for h in (0, 1)}
-        for name, covariates in COVARIATES.items():
-            population = studies.dropna(subset=covariates)
-            if population.empty:
-                continue
-            groups, pairs = count_groups(labelled, population, covariates, n_bands, args.u_scale)
-            groups["need"] = images_needed(groups, args.n_obs, args.n_ref)
-            row = {"negatives": rule, "effusions": severity, "covariates": name, "groups": len(groups), "smallest": hide(groups.studies.min())}
-            for once, title in ((False, "all studies"), (True, "one per patient")):
-                supplied = images_supplied(groups, pairs, groups.need.to_numpy(), once)
-                missing = groups.need - supplied
-                #need - missing would give away the counts that are not shown
-                groups["missing_once" if once else "missing"] = missing.astype(str).mask((supplied > 0) & (supplied < MIN_COUNT) & (missing > 0),
-                                                                                         f"over need-{MIN_COUNT}")
-                row.update({f"{title}: short": int((missing > 0).sum()), "% missing" + " " * once: f"{100 * missing.sum() / groups.need.sum():.1f}",
-                            "largest n_obs" + " " * once: f"{largest_n_obs(groups, pairs, args.n_ref, once):,}"})
-            summary.append(row)
-            for column, edges in (("age_band", args.age_bands), ("bmi_band", args.bmi_bands)):
-                if column in groups:
-                    groups[column] = groups[column].map(dict(enumerate(band_names(edges))))
-            tables.append(groups.drop(columns=["p_obs", "p_ref"]).assign(
-                studies=groups.studies.map(hide), patients=groups.patients.map(hide),
-                negatives=rule, effusions=severity, covariates=name))
+        groups, pairs = count_groups(labelled, studies, len(args.age_bands) + 1, args.u_scale)
+        groups["need"] = images_needed(groups, args.n_obs, args.n_ref)
+        row = {"negatives": rule, "effusions": severity, "groups": len(groups), "smallest": hide(groups.studies.min())}
+        for once, title in ((False, "all studies"), (True, "one per patient")):
+            supplied = images_supplied(groups, pairs, groups.need.to_numpy(), once)
+            missing = groups.need - supplied
+            #need - missing would give away the counts that are not shown
+            groups["missing_once" if once else "missing"] = missing.astype(str).mask((supplied > 0) & (supplied < MIN_COUNT) & (missing > 0),
+                                                                                     f"over need-{MIN_COUNT}")
+            row.update({f"{title}: short": int((missing > 0).sum()), "% missing" + " " * once: f"{100 * missing.sum() / groups.need.sum():.1f}",
+                        "largest n_obs" + " " * once: f"{largest_n_obs(groups, pairs, args.n_ref, once):,}"})
+        summary.append(row)
+        tables.append(groups.drop(columns=["p_obs", "p_ref"]).assign(
+            age_band=groups.age_band.map(dict(enumerate(band_names(args.age_bands)))),
+            studies=groups.studies.map(hide), patients=groups.patients.map(hide), negatives=rule, effusions=severity))
     say.table("Studies with each effusion (E) and cardiomegaly (H) label",
               pd.DataFrame(label_counts).T.rename_axis(["negatives", "effusions"]))
     say.table(f"Can every group supply {args.n_obs:,} observed outcomes and {args.n_ref:,} draws from each of Y(0) and Y(1)?",
@@ -426,7 +401,7 @@ def main():
 
     (out / f"{args.kw}.txt").write_text("\n".join(say.lines) + "\n")
     tables = pd.concat(tables)
-    first = ["negatives", "effusions", "covariates", "E", "H"]
+    first = ["negatives", "effusions", "E", "H"]
     tables[first + [c for c in tables if c not in first]].to_csv(out / f"{args.kw}_groups.csv", index=False)
     print(f"\nSaved to {out / args.kw}.txt and {out / args.kw}_groups.csv. They contain only totals, so you can share them")
 
