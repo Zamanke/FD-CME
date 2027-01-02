@@ -59,7 +59,8 @@ def front_door_target(A, M, X, Y, a0, *, propensities, estimator="KRR", n_landma
     n_landmarks  : for nystrom; None for the default of landmark_sizes at the size of the training folds
     params       : output of learn_hyperparams, used in every fold. None to learn them on each training fold, with one
                    lengthscale per column. Images have too many columns for that and would run out of memory, so for them
-                   params must be given, from learn_hyperparams(..., isotropic=True)
+                   params must be given, from learn_hyperparams(..., isotropic=True). A list has the output for each fold, in the
+                   order of the sorted fold labels
     lambda_grid  : for learn_hyperparams if params is None; None for its default
     seed         : for drawing the landmarks
     """
@@ -72,11 +73,19 @@ def front_door_target(A, M, X, Y, a0, *, propensities, estimator="KRR", n_landma
     keys = jax.random.split(jax.random.key(seed), len(splits))
     one_step_weights = _one_step_weights if estimator == "KRR" else one_step_weights_nystrom
 
+    if isinstance(params, list):
+        if len(params) != len(splits):
+            raise ValueError(f"expected params for each of the {len(splits)} folds, not {len(params)}")
+        params_per_fold = params
+    else:
+        params_per_fold = [params] * len(splits)
+
     N = A.shape[0]
     w = jnp.zeros((N, 1), Y.dtype)
-    for key, (tr, te, split) in zip(keys, splits):
+    for key, fold_params, (tr, te, split) in zip(keys, params_per_fold, splits):
         landmarks = _landmark_kw(estimator, key, tr.size, n_landmarks)
-        fold_params = _hyperparams(A[tr], M[tr], X[tr], Y[tr], lambda_grid) if params is None else params
+        if fold_params is None:
+            fold_params = _hyperparams(A[tr], M[tr], X[tr], Y[tr], lambda_grid)
         dr, regression = one_step_weights(*split, **_estimator_kw(fold_params, a0), **landmarks)
         #each direction is an average over its own fold, so combine them in proportion to the fold sizes
         w = w.at[te].add(te.size / N * dr).at[tr].add(te.size / N * regression)

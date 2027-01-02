@@ -411,8 +411,19 @@ def _one_step_difference_KRR(split, kw, y_rate, m_rate):
     dr_0, rhs_0, _ = one_step_terms_KRR(*split, a0=0, y_rate=y_rate, m_rate=m_rate, **kw)     # K_reg does not depend on a0
     return dr_1 - dr_0, jnp.linalg.solve(K_reg, sum(rhs_1) - sum(rhs_0))
 
-def KTE_KRR(A, M, X, Y, p_a_x, p_a_mx, *, kA, kM, kX, kA_m, kX_m, lambda_m, lambda_y, kY=None, clip=1e-5, folds=None,
-            within_halves=False, y_rate=1, m_rate=1):
+def _kw_per_fold(fold_kw, n_splits, **shared):
+    """The kernels and ridge penalties of each of the n_splits folds: fold_kw if given, and otherwise shared for all of them"""
+    given = [k for k, v in shared.items() if v is not None]
+    if fold_kw is None:
+        if len(given) < len(shared):
+            raise TypeError(f"missing {sorted(set(shared) - set(given))}: give these or fold_kw")
+        return [shared] * n_splits
+    if given or len(fold_kw) != n_splits or any(set(kw) != set(shared) for kw in fold_kw):
+        raise TypeError(f"fold_kw should have {sorted(shared)} for each of the {n_splits} folds, and then these cannot be given as well")
+    return list(fold_kw)
+
+def KTE_KRR(A, M, X, Y, p_a_x, p_a_mx, *, kA=None, kM=None, kX=None, kA_m=None, kX_m=None, lambda_m=None, lambda_y=None, fold_kw=None,
+            kY=None, clip=1e-5, folds=None, within_halves=False, y_rate=1, m_rate=1):
     """Doubly robust kernel treatment effect statistic with K-fold crossfitting, from precomputed (cached) propensities.
 
     Cross U-statistic for H0: the counterfactual mean embeddings under a0=1 and a0=0 are equal. 
@@ -435,17 +446,20 @@ def KTE_KRR(A, M, X, Y, p_a_x, p_a_mx, *, kA, kM, kX, kA_m, kX_m, lambda_m, lamb
                  e.g. fold_labels(n, K, within_halves=True), and propensities fitted in the same way
     y_rate, m_rate : misspecification: fit the regressions of phi(Y) and phi(M) on only the first N^rate of the N points that
                  they would otherwise be fitted on. 1 is no misspecification
+    fold_kw    : instead of kA, ..., lambda_y: a list with a dictionary of these for each fold, in the order of the sorted fold labels. For
+                 hyperparameters learnt on the training points of each fold. If folds is None, the first is for the fold of the first n points
     kY         : kernel on Y; median heuristic on the last n points if None
     returns    : scalar T
     """
     n = A.shape[0] // 2
-    kw = dict(kA=kA, kM=kM, kX=kX, kA_m=kA_m, kX_m=kX_m, lambda_m=lambda_m, lambda_y=lambda_y)
     if kY is None:
         kY = gaussian_kernel(ard_median_heuristic(Y[n:]))
 
     #psi(Z_i) = sum_l psi[i,l] phi(Y_l)
     psi = jnp.zeros((2 * n, 2 * n), p_a_x.dtype)
-    for tr, te, split in _crossfit_splits(A, M, X, p_a_x, p_a_mx, folds, within_halves, clip):
+    splits = _crossfit_splits(A, M, X, p_a_x, p_a_mx, folds, within_halves, clip)
+    fold_kw = _kw_per_fold(fold_kw, len(splits), kA=kA, kM=kM, kX=kX, kA_m=kA_m, kX_m=kX_m, lambda_m=lambda_m, lambda_y=lambda_y)
+    for kw, (tr, te, split) in zip(fold_kw, splits):
         dr, reg = _one_step_difference_KRR(split, kw, y_rate, m_rate)
         psi = psi.at[te, te].set(dr).at[np.ix_(te, tr[:reg.shape[0]])].set(reg.T)
 
@@ -475,8 +489,8 @@ def one_step_coordinates_nystrom(A_tr, M_tr, X_tr, Y_tr, A_te, M_te, X_te, Y_te,
     return _blocked_rows(lambda i: (dr_1 - dr_0)[i, None] * phi_Y(Y_te[i]) + (rhs_1(i) - rhs_0(i)).T @ coef,
                          A_te.shape[0], block)
 
-def KTE_nystrom(A, M, X, Y, p_a_x, p_a_mx, *, kA, kM, kX, kA_m, kX_m, lambda_m, lambda_y, kY=None, clip=1e-5,
-                folds=None, within_halves=False, y_rate=1, m_rate=1, n_landmarks=200, n_landmarks_Y=200, block=2048,
+def KTE_nystrom(A, M, X, Y, p_a_x, p_a_mx, *, kA=None, kM=None, kX=None, kA_m=None, kX_m=None, lambda_m=None, lambda_y=None,
+                fold_kw=None, kY=None, clip=1e-5, folds=None, within_halves=False, y_rate=1, m_rate=1, n_landmarks=200, n_landmarks_Y=200, block=2048,
                 jitter=1e-8, rng_key=None):
     """KTE_KRR for large n: the same K-fold crossfitted statistic, with Nystrom ridge regressions and a projected
     outcome embedding.
@@ -484,7 +498,7 @@ def KTE_nystrom(A, M, X, Y, p_a_x, p_a_mx, *, kA, kM, kX, kA_m, kX_m, lambda_m, 
     Projecting phi(Y) costs power and too few regression landmarks can break calibration: increase
     n_landmarks until T is stable.
 
-    A, M, X, Y, p_a_x, p_a_mx, folds, within_halves, y_rate, m_rate : as in KTE_KRR
+    A, M, X, Y, p_a_x, p_a_mx, folds, within_halves, y_rate, m_rate, fold_kw : as in KTE_KRR
     n_landmarks : landmarks for both regressions, drawn uniformly from each fold's training points
     n_landmarks_Y : landmarks for phi(Y), drawn uniformly from the last n points
     kY          : kernel on Y; median heuristic on the last n points if None
@@ -503,11 +517,11 @@ def KTE_nystrom(A, M, X, Y, p_a_x, p_a_mx, *, kA, kM, kX, kA_m, kX_m, lambda_m, 
 
     #psi at every point, as coordinates in the span of phi(Y_land)
     psi = jnp.zeros((2 * n, Y_land.shape[0]), p_a_x.dtype)
-    for key, (tr, te, (A_tr, M_tr, X_tr, A_te, M_te, X_te, p_x, p_mx)) in zip(keys[1:], splits):
+    fold_kw = _kw_per_fold(fold_kw, len(splits), kA=kA, kM=kM, kX=kX, kA_m=kA_m, kX_m=kX_m, lambda_m=lambda_m, lambda_y=lambda_y)
+    for key, kw, (tr, te, (A_tr, M_tr, X_tr, A_te, M_te, X_te, p_x, p_mx)) in zip(keys[1:], fold_kw, splits):
         psi = psi.at[te].set(one_step_coordinates_nystrom(
             A_tr, M_tr, X_tr, Y[tr], A_te, M_te, X_te, Y[te], p_x, p_mx,
-            kA=kA, kM=kM, kX=kX, kA_m=kA_m, kX_m=kX_m, kY=kY, lambda_m=lambda_m, lambda_y=lambda_y,
-            landmarks=sample_landmarks(key, tr.size, n_landmarks), Y_land=Y_land, y_rate=y_rate, m_rate=m_rate, block=block, jitter=jitter))
+            **kw, kY=kY, landmarks=sample_landmarks(key, tr.size, n_landmarks), Y_land=Y_land, y_rate=y_rate, m_rate=m_rate, block=block, jitter=jitter))
 
     f = psi[:n] @ psi[n:].mean(axis=0)
     return jnp.sqrt(n) * f.mean() / f.std()
